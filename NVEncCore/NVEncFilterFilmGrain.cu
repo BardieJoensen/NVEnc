@@ -1433,7 +1433,7 @@ struct NVEncFilterFilmGrain::AnalyzerState {
 
 NVEncFilmGrainAnalyzerConfig::NVEncFilmGrainAnalyzerConfig() :
     enable(true), analyzeChroma(true), clipToRestrictedRange(true),
-    denoiser(FGS_DENOISE_FFT3D), fft3dTemporal(1), motionRefs(2), residualRetain(0.0f), autoRetainMax(0.5f), retainLowpassSigma(0.0f), denoiseLevel(0.0f),
+    denoiser(FGS_DENOISE_FFT3D), fft3dTemporal(1), motionRefs(2), residualRetain(0.0f), autoRetainMax(0.5f), retainLowpassSigma(0.0f), darkAreaRule(false), denoiseLevel(0.0f),
     denoisePasses(2), modelWindow(8), minModelFrames(1), minFlatBlocks(8),
     minFlatFraction(0.02f), minNoiseLevel(0.5f), maxNoiseLevel(50.0f) {
 }
@@ -1448,6 +1448,7 @@ bool NVEncFilmGrainAnalyzerConfig::operator==(const NVEncFilmGrainAnalyzerConfig
         && residualRetain == other.residualRetain
         && autoRetainMax == other.autoRetainMax
         && retainLowpassSigma == other.retainLowpassSigma
+        && darkAreaRule == other.darkAreaRule
         && denoiseLevel == other.denoiseLevel
         && denoisePasses == other.denoisePasses
         && modelWindow == other.modelWindow
@@ -1459,7 +1460,7 @@ bool NVEncFilmGrainAnalyzerConfig::operator==(const NVEncFilmGrainAnalyzerConfig
 }
 
 tstring NVEncFilmGrainAnalyzerConfig::print() const {
-    return strsprintf(_T("film-grain: denoise=%s%s, denoiser=%s, chroma=%s, window=%d%s%s%s"),
+    return strsprintf(_T("film-grain: denoise=%s%s, denoiser=%s, chroma=%s, window=%d%s%s%s%s"),
         denoiseLevel <= 0.0f ? _T("auto") : _T(""),
         denoiseLevel <= 0.0f ? _T("") : strsprintf(_T("%.2f"), denoiseLevel).c_str(),
         denoiser == FGS_DENOISE_FFT3D
@@ -1469,7 +1470,8 @@ tstring NVEncFilmGrainAnalyzerConfig::print() const {
         denoiser == FGS_DENOISE_MOTION ? strsprintf(_T(", motion-refs=%d"), motionRefs).c_str() : _T(""),
         residualRetain < 0.0f ? strsprintf(_T(", retain=auto, retain-max=%.2f"), autoRetainMax).c_str()
             : (residualRetain > 0.0f ? strsprintf(_T(", retain=%.2f"), residualRetain).c_str() : _T("")),
-        retainLowpassSigma > 0.0f ? strsprintf(_T(", retain-lp=%.2f"), retainLowpassSigma).c_str() : _T(""));
+        retainLowpassSigma > 0.0f ? strsprintf(_T(", retain-lp=%.2f"), retainLowpassSigma).c_str() : _T(""),
+        darkAreaRule ? _T(", dark-area=1") : _T(""));
 }
 
 RGYFrameDataFilmGrain::RGYFrameDataFilmGrain() :
@@ -2646,6 +2648,41 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         // throughout the same frame, regardless of raster traversal order.
         const bool fullChromaProtection = prm->filmGrain.residualRetain < 0.0f
             || m_state->synthesisRecovery.gain() < 1.0;
+        // dark-area: per-frame pixel area per 8-bit luma code, split into clean
+        // (constant or quiet) and grainy 16x16 regions. Built before any guard
+        // runs so the decision cannot depend on raster order. A region's area
+        // is spread evenly over its code span so every pixel counts once.
+        constexpr int darkCeiling = 40;
+        std::array<double, 256> darkCleanArea = {}, darkGrainyArea = {};
+        if (prm->filmGrain.darkAreaRule) {
+            for (int i = 0; i < blockCount; ++i) {
+                const int blockWidth = std::min(FGS_BLOCK_SIZE, luma.width - (i % m_blocksX) * FGS_BLOCK_SIZE);
+                const int blockHeight = std::min(FGS_BLOCK_SIZE, luma.height - (i / m_blocksX) * FGS_BLOCK_SIZE);
+                for (int region = 0; region < 4; ++region) {
+                    const auto& evidence = metrics[i].sourceRegions[region];
+                    const int width = std::min(FGS_QUIET_SIZE, blockWidth - (region % 2) * FGS_QUIET_SIZE);
+                    const int height = std::min(FGS_QUIET_SIZE, blockHeight - (region / 2) * FGS_QUIET_SIZE);
+                    if (width <= 0 || height <= 0) continue;
+                    const int lo = clamp(static_cast<int>(std::floor(evidence.minCode / depthScale)), 0, 255);
+                    const int hi = clamp(static_cast<int>(std::ceil(evidence.maxCode / depthScale)), lo, 255);
+                    const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3;
+                    auto& area = clean ? darkCleanArea : darkGrainyArea;
+                    const double share = static_cast<double>(width) * height / (hi - lo + 1);
+                    for (int code = lo; code <= hi; ++code) area[code] += share;
+                }
+            }
+        }
+        // True when grainy picture outweighs clean areas over the dark range
+        // [first, last], so the clean-source caps are skipped for luma.
+        auto darkGrainyDominates = [&](const int plane, const int first, const int last) {
+            if (!prm->filmGrain.darkAreaRule || plane != 0 || last > darkCeiling) return false;
+            double clean = 0.0, grainy = 0.0;
+            for (int code = first; code <= last; ++code) {
+                clean += darkCleanArea[code];
+                grainy += darkGrainyArea[code];
+            }
+            return grainy > clean;
+        };
         for (int plane = 0; plane < (prm->filmGrain.analyzeChroma ? 3 : 1); ++plane) {
             auto protectSource = [&](const auto& evidence, const int blockWidth, const int blockHeight, const double sigmaLimit) {
                 if (blockWidth < 8 || blockHeight < 8) return;
@@ -2681,7 +2718,8 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 const double sourceLumaMean = evidence.mean / depthScale;
                 const bool activeLuma = sourceLumaMean > 20.0 && sourceLumaMean < 232.0;
                 const bool constantSource = plane ? sigma == 0.0 && activeLuma : evidence.minCode == evidence.maxCode;
-                if (constantSource && modeled > 0.0) {
+                const bool darkGrainy = darkGrainyDominates(plane, first, last);
+                if (constantSource && modeled > 0.0 && !darkGrainy) {
                     m_state->cleanCaps.preserveRange(plane, first, last, 0.0);
                 }
                 // Merely quiet neutral chroma in clipped black/white regions is
@@ -2699,7 +2737,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 if (plane && !constantSourceChroma && !fullChromaProtection
                     && !m_state->sourceCaps.hasProtection(0)) return;
                 quietSource.observe(plane, mean, sigma, modeled);
-                if (modeled - sigma > 0.25) {
+                if (modeled - sigma > 0.25 && !darkGrainy) {
                     // Retain source-supported variance; a quiet but nonzero
                     // source is not a reason to force its whole range to zero.
                     m_state->sourceCaps.preserveRange(plane, first, last, sigma / modeled);

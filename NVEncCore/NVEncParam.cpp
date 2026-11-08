@@ -114,6 +114,7 @@ NVEncVideoParamAV1::NVEncVideoParamAV1() :
     filmGrainRetain(0.0f),
     filmGrainRetainMax(0.5f),
     filmGrainRetainLp(0.0f),
+    filmGrainDarkArea(0),
     filmGrainTable(),
     filmGrainTableOut() {
 }
