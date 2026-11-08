@@ -1397,6 +1397,10 @@ struct NVEncFilterFilmGrain::AnalyzerState {
     fgsmodel::FilmGrainSynthesisRecovery synthesisRecovery;
     fgsmodel::FilmGrainSourceCaps sourceCaps;
     fgsmodel::FilmGrainSourceCaps cleanCaps;
+    // dark-area only: replica of sourceCaps' luma gate. The rule can skip luma
+    // caps, which must not change when the quiet-chroma guard runs, so this
+    // receives every luma preserveRange production would make.
+    fgsmodel::FilmGrainSourceCaps lumaGate;
     bool sourceFallbackActive;
     int fidelityRecoveryFrames;
 
@@ -1410,7 +1414,7 @@ struct NVEncFilterFilmGrain::AnalyzerState {
         if (framesSinceModelUpdate < std::numeric_limits<int>::max()) ++framesSinceModelUpdate;
     }
     void clear(const bool resetRecovery = false) {
-        if (resetRecovery) { synthesisRecovery.reset(); sourceCaps.reset(); cleanCaps.reset(); }
+        if (resetRecovery) { synthesisRecovery.reset(); sourceCaps.reset(); cleanCaps.reset(); lumaGate.reset(); }
         history.clear();
         previousBlockMeans.clear();
         stableNoise = 0.0f;
@@ -2612,6 +2616,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
     NV_ENC_FILM_GRAIN_PARAMS_AV1 unlimitedParams = params;
     m_state->sourceCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
     m_state->cleanCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
+    m_state->lumaGate.advance(modelValid && (freshFitValid || diagnostics.freshModel));
     if (modelValid && params.applyGrain) {
         float predicted[3][FGS_STRENGTH_LUT_SIZE];
         const uint8_t *values[3] = { params.pointYValue, params.pointCbValue, params.pointCrValue };
@@ -2638,6 +2643,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     std::min(8, blockHeight - (region / 4) * 8));
                 if (gain < 1.0) {
                     m_state->sourceCaps.preserveRange(0, first, last, gain);
+                    m_state->lumaGate.preserveRange(0, first, last, gain);
                 }
             }
         }
@@ -2665,7 +2671,11 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     if (width <= 0 || height <= 0) continue;
                     const int lo = clamp(static_cast<int>(std::floor(evidence.minCode / depthScale)), 0, 255);
                     const int hi = clamp(static_cast<int>(std::ceil(evidence.maxCode / depthScale)), lo, 255);
-                    const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3;
+                    // r2: a smooth gradient has raw 16x16 sigma above 0.3 from its
+                    // slope; production protects it through the 32x32 detrended
+                    // check (sigma limit 0.5), so it counts as clean here too.
+                    const bool parentClean = blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= 0.5;
+                    const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3 || parentClean;
                     auto& area = clean ? darkCleanArea : darkGrainyArea;
                     const double share = static_cast<double>(width) * height / (hi - lo + 1);
                     for (int code = lo; code <= hi; ++code) area[code] += share;
@@ -2735,12 +2745,14 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 // quiet chroma retains the recovery/auto policy above.
                 const bool constantSourceChroma = plane && sigma == 0.0 && activeLuma;
                 if (plane && !constantSourceChroma && !fullChromaProtection
-                    && !m_state->sourceCaps.hasProtection(0)) return;
+                    && !(prm->filmGrain.darkAreaRule ? m_state->lumaGate.hasProtection(0)
+                                                      : m_state->sourceCaps.hasProtection(0))) return;
                 quietSource.observe(plane, mean, sigma, modeled);
-                if (modeled - sigma > 0.25 && !darkGrainy) {
+                if (modeled - sigma > 0.25) {
                     // Retain source-supported variance; a quiet but nonzero
                     // source is not a reason to force its whole range to zero.
-                    m_state->sourceCaps.preserveRange(plane, first, last, sigma / modeled);
+                    if (!darkGrainy) m_state->sourceCaps.preserveRange(plane, first, last, sigma / modeled);
+                    if (!plane) m_state->lumaGate.preserveRange(0, first, last, sigma / modeled);
                 }
             };
             for (int i = 0; i < blockCount; ++i) {
