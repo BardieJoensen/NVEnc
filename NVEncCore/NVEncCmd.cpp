@@ -331,6 +331,9 @@ tstring encoder_help() {
         _T("                                  dark-area=0|1          experimental: skip the luma clean-source\n")
         _T("                                   caps at codes <= 40 where grainy dark picture outweighs\n")
         _T("                                   the clean dark area (default: 0 = off)\n")
+        _T("                                  range-clip=1|0         1 (default): on limited-range video the\n")
+        _T("                                   decoder clamps grained frames to 16-235 (chroma 16-240);\n")
+        _T("                                   0: no clamp, source values outside that range survive\n")
         _T("   --film-grain-table <path>    [AV1] read film grain parameters from an AOM filmgrn1 table.\n")
         _T("   --film-grain-table-out <path> write the measured film grain as an AOM filmgrn1 table\n")
         _T("                                  (with --av1-film-grain; also usable with --codec raw to\n")
@@ -1333,6 +1336,15 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 }
                 continue;
             }
+            if (param_arg == _T("range-clip")) {
+                if (param_val == _T("0") || param_val == _T("1")) {
+                    pParams->av1.filmGrainRangeClip = param_val == _T("1");
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" range-clip="), param_val);
+                    return 1;
+                }
+                continue;
+            }
             print_cmd_error_invalid_value(option_name, param);
             return 1;
         }
@@ -1968,7 +1980,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
         OPT_OPTBOOL(_T("--disable-seq-hdr"), av1.disableSeqHdr);
         if (pParams->av1.filmGrainAuto) {
             cmd << _T(" --av1-film-grain");
-            if (pParams->av1.filmGrainDenoise > 0.0f || !pParams->av1.filmGrainChroma || pParams->av1.filmGrainDenoiser != 0 || pParams->av1.filmGrainMotionRefs != 2 || pParams->av1.filmGrainRetain != 0.0f || pParams->av1.filmGrainRetainMax != 0.5f || pParams->av1.filmGrainRetainLp != 0.0f || pParams->av1.filmGrainDarkArea != 0) {
+            if (pParams->av1.filmGrainDenoise > 0.0f || !pParams->av1.filmGrainChroma || pParams->av1.filmGrainDenoiser != 0 || pParams->av1.filmGrainMotionRefs != 2 || pParams->av1.filmGrainRetain != 0.0f || pParams->av1.filmGrainRetainMax != 0.5f || pParams->av1.filmGrainRetainLp != 0.0f || pParams->av1.filmGrainDarkArea != 0 || pParams->av1.filmGrainRangeClip != 1) {
                 cmd << _T(" ");
                 bool needComma = false;
                 if (pParams->av1.filmGrainDenoise > 0.0f) {
@@ -2012,6 +2024,11 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
                 if (pParams->av1.filmGrainDarkArea != 0) {
                     if (needComma) cmd << _T(",");
                     cmd << _T("dark-area=1");
+                    needComma = true;
+                }
+                if (pParams->av1.filmGrainRangeClip != 1) {
+                    if (needComma) cmd << _T(",");
+                    cmd << _T("range-clip=0");
                 }
             }
         }

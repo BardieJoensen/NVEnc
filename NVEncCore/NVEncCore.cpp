@@ -2849,7 +2849,8 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
         if (inputParam->av1.filmGrainAuto) {
             auto& av1Config = m_stCreateEncodeParams.encodeConfig->encodeCodecConfig.av1Config;
             m_filmGrainOffParams = {};
-            m_filmGrainOffParams.clipToRestrictedRange = m_encVUI.colorrange != RGY_COLORRANGE_FULL;
+            m_filmGrainOffParams.clipToRestrictedRange = m_encVUI.colorrange != RGY_COLORRANGE_FULL
+                && inputParam->av1.filmGrainRangeClip != 0;
             av1Config.enableFilmGrainParams = 1;
             av1Config.filmGrainParams = &m_filmGrainOffParams;
         } else if (m_filmGrainTable) {
@@ -3573,7 +3574,12 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
         param->filmGrain.darkAreaRule = inputParam->av1.filmGrainDarkArea != 0;
         auto filmGrainVui = inputParam->common.out_vui;
         filmGrainVui.apply_auto(VuiFiltered, inputFrame.height);
-        param->filmGrain.clipToRestrictedRange = filmGrainVui.colorrange != RGY_COLORRANGE_FULL;
+        // range-clip=0: never ask the decoder to clamp grained frames to 16-235/240 (it would also
+        // clamp source values outside that range, on grained frames only).  Displays still clip
+        // below 16, so the luma level compensation keeps its black floor (restrictedBlackFloor).
+        const bool filmGrainLimitedRange = filmGrainVui.colorrange != RGY_COLORRANGE_FULL;
+        param->filmGrain.clipToRestrictedRange = filmGrainLimitedRange && inputParam->av1.filmGrainRangeClip != 0;
+        param->filmGrain.restrictedBlackFloor = filmGrainLimitedRange && inputParam->av1.filmGrainRangeClip == 0;
         NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
         auto sts = filterFilmGrain->init(param, m_pLog);
         if (sts != RGY_ERR_NONE) {

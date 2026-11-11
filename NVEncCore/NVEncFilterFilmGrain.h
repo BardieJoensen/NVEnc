@@ -55,7 +55,9 @@ enum FGSDenoiseEngine : int {
 struct NVEncFilmGrainAnalyzerConfig {
     bool enable;
     bool analyzeChroma;
-    bool clipToRestrictedRange;
+    bool clipToRestrictedRange; // signal clip_to_restricted_range: decoder clamps grained frames to 16-235 (chroma 16-240)
+    bool restrictedBlackFloor;  // range-clip=0 on limited-range video: no decoder clamp, but the luma level
+                               // compensation still treats 16 as black (a display clips below it)
     int denoiser;              // FGSDenoiseEngine
     int fft3dTemporal;         // FFT3D temporal radius bt: 1 (spatial) or 2 (prev+cur, delay-free)
     int motionRefs;            // causal motion references: 2 (default) or 1 (reduced cost)

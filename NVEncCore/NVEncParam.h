@@ -854,6 +854,7 @@ struct NVEncVideoParamAV1 {
     float filmGrainRetainMax;                      // ceiling for automatic residual retention (0.0 - 0.5)
     float filmGrainRetainLp;                       // Gaussian sigma (px) lowpassing the retained residual (0 = off, 0.5 - 8)
     int filmGrainDarkArea;                         // 1 = let grainy dark picture outweigh clean dark areas (luma codes <= 40)
+    int filmGrainRangeClip;                        // 1 = signal clip_to_restricted_range on limited-range output (default); 0 = decoder keeps grained values outside 16-235/240
     tstring filmGrainTable;                        // AOM filmgrn1 parameter table
     tstring filmGrainTableOut;                     // write measured grain as an AOM filmgrn1 table
 

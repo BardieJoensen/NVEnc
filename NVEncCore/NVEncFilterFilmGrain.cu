@@ -1436,7 +1436,7 @@ struct NVEncFilterFilmGrain::AnalyzerState {
 };
 
 NVEncFilmGrainAnalyzerConfig::NVEncFilmGrainAnalyzerConfig() :
-    enable(true), analyzeChroma(true), clipToRestrictedRange(true),
+    enable(true), analyzeChroma(true), clipToRestrictedRange(true), restrictedBlackFloor(false),
     denoiser(FGS_DENOISE_FFT3D), fft3dTemporal(1), motionRefs(2), residualRetain(0.0f), autoRetainMax(0.5f), retainLowpassSigma(0.0f), darkAreaRule(false), denoiseLevel(0.0f),
     denoisePasses(2), modelWindow(8), minModelFrames(1), minFlatBlocks(8),
     minFlatFraction(0.02f), minNoiseLevel(0.5f), maxNoiseLevel(50.0f) {
@@ -1446,6 +1446,7 @@ bool NVEncFilmGrainAnalyzerConfig::operator==(const NVEncFilmGrainAnalyzerConfig
     return enable == other.enable
         && analyzeChroma == other.analyzeChroma
         && clipToRestrictedRange == other.clipToRestrictedRange
+        && restrictedBlackFloor == other.restrictedBlackFloor
         && denoiser == other.denoiser
         && fft3dTemporal == other.fft3dTemporal
         && motionRefs == other.motionRefs
@@ -1464,7 +1465,7 @@ bool NVEncFilmGrainAnalyzerConfig::operator==(const NVEncFilmGrainAnalyzerConfig
 }
 
 tstring NVEncFilmGrainAnalyzerConfig::print() const {
-    return strsprintf(_T("film-grain: denoise=%s%s, denoiser=%s, chroma=%s, window=%d%s%s%s%s"),
+    return strsprintf(_T("film-grain: denoise=%s%s, denoiser=%s, chroma=%s, window=%d%s%s%s%s%s"),
         denoiseLevel <= 0.0f ? _T("auto") : _T(""),
         denoiseLevel <= 0.0f ? _T("") : strsprintf(_T("%.2f"), denoiseLevel).c_str(),
         denoiser == FGS_DENOISE_FFT3D
@@ -1475,7 +1476,8 @@ tstring NVEncFilmGrainAnalyzerConfig::print() const {
         residualRetain < 0.0f ? strsprintf(_T(", retain=auto, retain-max=%.2f"), autoRetainMax).c_str()
             : (residualRetain > 0.0f ? strsprintf(_T(", retain=%.2f"), residualRetain).c_str() : _T("")),
         retainLowpassSigma > 0.0f ? strsprintf(_T(", retain-lp=%.2f"), retainLowpassSigma).c_str() : _T(""),
-        darkAreaRule ? _T(", dark-area=1") : _T(""));
+        darkAreaRule ? _T(", dark-area=1") : _T(""),
+        restrictedBlackFloor ? _T(", range-clip=0") : _T(""));
 }
 
 RGYFrameDataFilmGrain::RGYFrameDataFilmGrain() :
@@ -2962,7 +2964,11 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 plane, diagnostics.templateGain[plane]);
         }
         if ((sts = m_strengthLut->copyHtoDAsync(stream)) != RGY_ERR_NONE) return sts;
-        const int rangeMin = prm->filmGrain.clipToRestrictedRange ? (16 << (bitDepth - 8)) : 0;
+        // Floor: where the played-out picture clips at black.  With the decoder clamp that is 16;
+        // with range-clip=0 the decoder keeps values below 16 but a limited-range display still
+        // shows them as black, so the same floor (and the same base as with the clamp) applies.
+        // Ceiling: only the decoder clamp clips at 235; without it values above 235 are kept.
+        const int rangeMin = (prm->filmGrain.clipToRestrictedRange || prm->filmGrain.restrictedBlackFloor) ? (16 << (bitDepth - 8)) : 0;
         const int rangeMax = prm->filmGrain.clipToRestrictedRange ? (235 << (bitDepth - 8)) : ((1 << bitDepth) - 1);
         const auto lumaOut = getPlane(output, RGY_PLANE_Y);
         const auto lut = static_cast<const float *>(m_strengthLut->ptrDevice);
