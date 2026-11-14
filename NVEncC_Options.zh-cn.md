@@ -281,6 +281,7 @@
     - [--vpp-anime4k-shader \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-anime4k-shader-param1value1param2value2)
     - [--vpp-onnx \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-onnx-param1value1param2value2)
     - [--vpp-onnx-deint \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-onnx-deint-param1value1param2value2)
+    - [--vpp-vhs-restore \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-vhs-restore-param1value1param2value2)
     - [--vpp-onnx-model-dir \<string\>](#--vpp-onnx-model-dir-string)
     - [--vpp-onnx-cache-dir \<string\>](#--vpp-onnx-cache-dir-string)
     - [--vpp-rife-ov \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-rife-ov-param1value1param2value2)
@@ -1271,7 +1272,7 @@ avhw 读取器的限制：该选项使用时间戳将帧从解码顺序重排为
 
 格式为 hh:mm:ss.ms。"hh" 或 "mm" 可以省略。转码将从这一指定的视频时间开始。
 
-与[--trim](#--trim-intintintintintint)相比，这一设置不那么精确但更快。如果你需要精确，请使用[--trim](#--trim-intintintintintint)。
+avhw/avsw 会跳到附近的关键帧，因此速度快但不精确。avi/avs/vpy 则从该时刻对应的帧开始。如果需要精确的帧范围，请使用[--trim](#--trim-intintintintintint)。
 
 ```
 示例 1: --seek 0:01:15.400
@@ -2043,6 +2044,7 @@ vpp过滤器的应用顺序是固定的，与命令行的顺序无关，将按�
 - [--vpp-anime4k-shader](#--vpp-anime4k-shader-param1value1param2value2)
 - [--vpp-onnx](#--vpp-onnx-param1value1param2value2)
 - [--vpp-onnx-deint](#--vpp-onnx-deint-param1value1param2value2)
+- [--vpp-vhs-restore](#--vpp-vhs-restore-param1value1param2value2)
 - [--vpp-onnx-model-dir](#--vpp-onnx-model-dir-string)
 - [--vpp-onnx-cache-dir](#--vpp-onnx-cache-dir-string)
 - [--vpp-rife-ov](#--vpp-rife-ov-param1value1param2value2)
@@ -2662,7 +2664,9 @@ RFF（Reflect the Repeat Field）标记。可以解决由于 RFF 引发的 avsyn
   启用 UCF stage。默认: off。
 
 - nr=&lt;bool&gt;  
-  对最终 KFM 输出应用 degrain。默认: off。
+  在24p/30p分支中，在UCF之后、patch处理之前使用`vpp-degrain`降噪。60p分支不进行降噪，`mode=60`时禁用。默认: off。
+  输入高度至少为720时，NR使用`blksize=32`，否则使用`16`。`search_early_sad` / `spatial_early_sad`继承KFM设置（预设值或显式覆盖值）。
+  `rff=on`保留的逐行RFF原始帧跳过UCF和patch处理，在24p分支中降噪。
 
 - is120=&lt;bool&gt;  
   120fps duration 修正用保留参数。默认: on。
@@ -4560,9 +4564,11 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   - model=&lt;string&gt;  
     ONNX 模型文件路径（必需）。指定了 `--vpp-onnx-model-dir` 时，models.json 中注册的模型可省略扩展名。
   - provider=&lt;string&gt; （默认：auto）  
-    执行提供器。auto / cuda / tensorrt (trt)
+    执行提供器。auto / cuda / tensorrt (trt)。`auto` 优先使用 TensorRT，TensorRT 不可用或无法构建该模型的引擎时回退到 CUDA。
   - prec=&lt;string&gt; （默认：auto）  
-    TensorRT 计算精度。auto / fp16 (f16) / fp32 (f32)。使用 TensorRT 时 auto 为 fp16。CUDA 提供器使用 fp32。
+    推理精度。auto / fp16 (f16) / fp32 (f32)。该设置用于 TensorRT 构建引擎，CUDA 提供器按 fp32 运行。  
+    - `provider=auto` / `provider=tensorrt`：auto 会构建 fp16 引擎。TensorRT 在构建引擎时从 fp32 模型转换，因此不需要额外的模型文件。  
+    - models.json 中标记 `fp32: true` 的模型（如 NNEDI3）在 auto / tensorrt 下也强制 fp32。
   - colormatrix=&lt;string&gt; （默认：auto）  
     接受与 [`--colormatrix`](#--colormatrix-string) 相同的名称。`--vpp-onnx` 支持 auto / auto_res / smpte170m / bt470bg / bt709 / bt2020nc。旧名称 bt601、bt2020 也作为 smpte170m、bt2020nc 的别名接受。
   - colormatrix_out=&lt;string&gt; （默认：auto）  
@@ -4589,7 +4595,7 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
 
 - **兼容性参数**
   - device=&lt;string&gt;、interop=&lt;string&gt;  
-    为与 QSVEnc/VCEEnc 的命令行兼容性而接受，但 NVEnc 不会用它们选择推理设备或传输方式。推理绑定到编码器所用的 CUDA 设备，并使用经由主机内存回读的路径。
+    为与QSVEnc/VCEEnc的命令行兼容性而接受，但NVEnc不会用它们选择推理设备或传输方式。推理绑定到编码器所用的CUDA设备。前后处理在CUDA上运行，并优先使用共享GPU张量进行推理。无法使用共享推理时，仅通过主机内存传输float张量。
 
 - **可用模型名**
 
@@ -4637,6 +4643,7 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
 
 `stdeint` 与 `stdeint_fast` 注册项使用 ST-DeInt（3 通道输入，6 通道半高输出）。`DDD` 注册项使用 DDD（三场、转置的 9 通道输入与 3 通道输出）。`mode=bob` 对每个输入帧输出两个逐行帧并使帧率翻倍；`mode=normal` 使用首先显示的场输出一帧。TFF/BFF 场序得以保留。逐行输入直接透传，不做神经网络反交错。
 
+
 此滤镜仅接受 8bit YUV420 输入，帧高须为不小于 4 的偶数。推理使用带 CUDA 或 TensorRT 执行提供器的 ONNX Runtime。DDD 将张量打包与输出交织放在主机内存上执行，推理仍在 GPU 上运行。
 
 - **参数**
@@ -4653,12 +4660,32 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   - colorrange=&lt;string&gt; （默认：auto）  
     输入彩色范围：auto / limited (tv) / full (pc)。
 
-NVEnc 和 HWEnc-onnx-models 的发布压缩包中均不包含 ST-DeInt 或 DDD 模型文件。请自行确认相关权利与许可，单独放置或生成模型，然后在 [HWEnc-onnx-models 仓库](https://github.com/rigaya/HWEnc-onnx-models) 中运行 `run_all.py` 生成 `onnx_deint_models.json`。
+DDDとvhs-restoreのモデル・ライセンス・`onnx_deint_models.json`は、[HWEnc-onnx-models](https://github.com/rigaya/HWEnc-onnx-models)のデインターレース用アーカイブに収録する。ST-DeIntはライセンスが未確定のため標準の取得・生成・配布対象に含めない。
 
 ```
 --vpp-onnx-model-dir C:\models\HWEnc-onnx-models
---vpp-onnx-deint model=stdeint,mode=bob,precision=fp32
 --vpp-onnx-deint model=DDD,mode=normal,precision=auto
+```
+
+VHS修復モデルはこのオプションでは使用できない。[`--vpp-vhs-restore`](#--vpp-vhs-restore-param1value1param2value2)を使用すること。
+
+### --vpp-vhs-restore [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
+PAL/SECAM向けのVHS修復モデルを適用し、その後にGPU版Bwdifでデインターレースする。修復モデル自体は欠落フィールドを生成するデインターレースモデルではない。`--vpp-onnx-deint`および他のデインターレースフィルターとは併用できない。
+
+偶数行のフィールドを上段、奇数行を下段へ配置して推論し、元の行順へ戻してからBwdifを適用する。ノイズ除去は追加しない。映像の並べ替え・推論・補間は共有CUDA経路で実行し、ホスト経路へフォールバックしない。
+
+入力は8bit YUV420、高さは4の倍数。TFF/BFFを維持し、Bwdifの前後フレーム参照により1フレーム遅延する。プログレッシブ入力は修復せず、bobでは2枚に複製して出力する。
+
+- model=&lt;string&gt;（必須）：`vhs_restore_pal`または`vhs_restore_secam`。モデル配置先は[`--vpp-onnx-model-dir`](#--vpp-onnx-model-dir-string)で指定する。
+- enable=&lt;bool&gt;：true（デフォルト）/ false。
+- mode=&lt;string&gt;：bob（デフォルト、倍フレームレート）/ normal（元のフレームレート）。
+- precision=&lt;string&gt;：fp32（デフォルト）/ auto。
+- colormatrix=&lt;string&gt;：auto（デフォルト）/ auto_res / bt709 / smpte170m / bt470bg / bt2020nc。
+- colorrange=&lt;string&gt;：auto（デフォルト）/ limited（tv）/ full（pc）。
+
+```
+--vpp-onnx-model-dir C:\models\HWEnc-onnx-models
+--vpp-vhs-restore model=vhs_restore_pal,mode=bob,precision=fp32
 ```
 
 ### --vpp-onnx-model-dir &lt;string&gt;
@@ -4668,7 +4695,7 @@ NVEnc 和 HWEnc-onnx-models 的发布压缩包中均不包含 ST-DeInt 或 DDD �
 
 模型文件可从 [https://github.com/rigaya/HWEnc-onnx-models/releases](https://github.com/rigaya/HWEnc-onnx-models/releases) 下载。下载 zip 压缩包，解压到任意目录并指定该目录。
 
-发布压缩包中不包含 ST-DeInt 或 DDD 模型，也不包含反交错清单文件。请自行生成或放置这些文件、确认权利与许可，并使用 `run_all.py` 生成 `onnx_deint_models.json` 后再使用 `--vpp-onnx-deint`。
+`--vpp-onnx-deint`と`--vpp-vhs-restore`では、デインターレース用アーカイブを展開したルートディレクトリを指定する。`vhs_restore_pal`/`vhs_restore_secam`とDDDは同梱の`onnx_deint_models.json`から解決する。
 
 此选项仅指定模型文件的位置。ONNX Runtime GPU、CUDA runtime、cuDNN、TensorRT 及相关 DLL 仍需通过 `PATH` 或放到 `NVEncC64.exe` 同目录使其可见。
 
@@ -4679,12 +4706,12 @@ NVEnc 和 HWEnc-onnx-models 的发布压缩包中均不包含 ST-DeInt 或 DDD �
 ### --vpp-onnx-cache-dir &lt;string&gt;
 用于缓存 TensorRT 引擎的目录。
 
-省略此选项时禁用缓存。首次运行会构建引擎；此后在模型内容、精度、输入形状与运行环境相同的情况下可直接加载缓存引擎，显著缩短启动时间。
+省略时使用按用户划分的默认缓存目录（Windows：`%LOCALAPPDATA%\NVEnc\onnx`，Linux：`$XDG_CACHE_HOME/nvenc/onnx` 或 `~/.cache/nvenc/onnx`）。`provider=auto` 与 `provider=tensorrt` 会使用 TensorRT，因此首次运行会构建引擎；此后在模型内容、精度、输入形状与运行环境相同的情况下可直接加载缓存引擎，显著缩短启动时间。指定 `provider=cuda` 则不使用 TensorRT。
 
 按 NVEnc 版本与修订号、ONNX Runtime 版本、CUDA 驱动 API 版本和 GPU 分别使用不同的子目录。TensorRT 版本不匹配会由 TensorRT 自身的引擎兼容性检查检出，随后相应引擎会重建一次。同一运行环境中的模型共享 timing cache。旧环境的目录不会被自动删除。
 
 ```
---vpp-onnx-cache-dir C:\models\HWEnc-onnx-cache
+--vpp-onnx-cache-dir C:\models\NVEnc-onnx-cache
 ```
 
 ### --vpp-rife-ov [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

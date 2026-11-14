@@ -2244,6 +2244,7 @@ const CX_DESC list_vpp_onnx_deint_mode[] = {
 
 VppOnnxDeint::VppOnnxDeint() :
     enable(false),
+    operation(VppOnnxDeintOperation::Unspecified),
     modelFile(),
     device(_T("GPU.0")),
     precision(_T("fp32")),
@@ -2254,6 +2255,7 @@ VppOnnxDeint::VppOnnxDeint() :
 
 bool VppOnnxDeint::operator==(const VppOnnxDeint& x) const {
     return enable == x.enable
+        && (operation == VppOnnxDeintOperation::VhsRestore) == (x.operation == VppOnnxDeintOperation::VhsRestore)
         && modelFile == x.modelFile
         && device == x.device
         && precision == x.precision
@@ -4550,7 +4552,7 @@ RGYParamCommon::RGYParamCommon() :
     videoMetadata(),
     formatMetadata(),
     seekRatio(0.0f),
-    seekSec(0.0f),               //指定された秒数分先頭を飛ばす
+    seekSec(0.0),                //指定された秒数分先頭を飛ばす
     seekToSec(0.0f),
     nSubtitleSelectCount(0),
     ppSubtitleSelectList(nullptr),

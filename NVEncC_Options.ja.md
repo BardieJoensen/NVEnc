@@ -276,6 +276,7 @@
   - [--vpp-anime4k-shader \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-anime4k-shader-param1value1param2value2)
   - [--vpp-onnx \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-onnx-param1value1param2value2)
   - [--vpp-onnx-deint \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-onnx-deint-param1value1param2value2)
+  - [--vpp-vhs-restore \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-vhs-restore-param1value1param2value2)
   - [--vpp-onnx-model-dir \<string\>](#--vpp-onnx-model-dir-string)
   - [--vpp-onnx-cache-dir \<string\>](#--vpp-onnx-cache-dir-string)
   - [--vpp-rife-ov \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-rife-ov-param1value1param2value2)
@@ -1229,7 +1230,7 @@ libavが読み込み時に解析する最大のサイズをbyte単位で指定�
 
 ### --seek [[&lt;int&gt;:]&lt;int&gt;:]&lt;int&gt;[.&lt;int&gt;]
 書式は、hh:mm:ss.ms。"hh"や"mm"は省略可。
-高速だが不正確なシークをしてからエンコードを開始する。正確な範囲指定を行いたい場合は[--trim](#--trim-intintintintintint)で行う。
+指定時刻からエンコードを開始する。avhw/avswではキーフレーム単位の高速なシークになる。avi/avs/vpyではその時刻のフレームから読む。正確な範囲指定を行いたい場合は[--trim](#--trim-intintintintintint)で行う。
 
 - 使用例
   ```
@@ -1984,6 +1985,7 @@ vppフィルタの適用順は固定で、コマンドラインの順序によ�
 - [--vpp-anime4k-shader](#--vpp-anime4k-shader-param1value1param2value2)
 - [--vpp-onnx](#--vpp-onnx-param1value1param2value2)
 - [--vpp-onnx-deint](#--vpp-onnx-deint-param1value1param2value2)
+- [--vpp-vhs-restore](#--vpp-vhs-restore-param1value1param2value2)
 - [--vpp-onnx-model-dir](#--vpp-onnx-model-dir-string)
 - [--vpp-onnx-cache-dir](#--vpp-onnx-cache-dir-string)
 - [--vpp-rife-ov](#--vpp-rife-ov-param1value1param2value2)
@@ -2635,7 +2637,9 @@ nnediによるインタレ解除を行う。
   - ucf=&lt;bool&gt;  
     UCF段を有効化。デフォルト: off。
   - nr=&lt;bool&gt;  
-    最終出力に `vpp-degrain` を適用。デフォルト: off。
+    24p/30pの枝で、UCFの後・patchの前に`vpp-degrain`によるNRを適用する。60pの枝には適用せず、`mode=60`では無効。デフォルト: off。
+    NRの`blksize`は入力の高さが720以上なら32、それ未満なら16。`search_early_sad` / `spatial_early_sad`はKFMの設定（プリセット値または明示指定）を引き継ぐ。
+    `rff=on`で保持するプログレッシブRFF原画は、UCFとpatchを省略し、24pの枝でNRを適用する。
   - is120=&lt;bool&gt;  
     120fps duration補正用の予約フラグ。デフォルト: on。
   - rff=&lt;bool&gt;  
@@ -4539,9 +4543,12 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   - model=&lt;string&gt;  
     ONNXモデルファイルのパス (必須)。`--vpp-onnx-model-dir` 指定時は、models.json に登録されたモデル名を拡張子なしで指定可能。
   - provider=&lt;string&gt; (デフォルト: auto)  
-    推論に使用する実行プロバイダ。auto / cuda / tensorrt (trt)
+    推論に使用する実行プロバイダ。auto / cuda / tensorrt (trt)。  
+    `auto` は TensorRT を優先し、TensorRT が使えない・そのモデルの engine を構築できない場合は CUDA へフォールバックする。
   - prec=&lt;string&gt; (デフォルト: auto)  
-    TensorRTの演算精度。auto / fp16 (f16) / fp32 (f32)。autoはTensorRTでfp16を使用する。CUDA providerではfp32を使用する。
+    推論精度。auto / fp16 (f16) / fp32 (f32)。TensorRT のエンジン生成時に適用される設定で、CUDA provider は fp32 で実行する。  
+    - `provider=auto` / `provider=tensorrt`: auto は fp16 のエンジンを生成する。TensorRT は fp32 モデルからエンジン生成時に fp16 化するため、追加のモデルファイルは不要。  
+    - `models.json` で `fp32: true` が付いたモデル (NNEDI3 など) は、auto / tensorrt でも fp32 を強制する。
   - colormatrix=&lt;string&gt; (デフォルト: auto)  
     [`--colormatrix`](#--colormatrix-string) と同じ名前を受け付ける。`--vpp-onnx` で対応するのは auto / auto_res / smpte170m / bt470bg / bt709 / bt2020nc。互換性のため、旧指定名の bt601 と bt2020 も smpte170m / bt2020nc の別名として受け付ける。
   - colormatrix_out=&lt;string&gt; (デフォルト: auto)  
@@ -4568,7 +4575,7 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
 
 - **互換用パラメータ**
   - device=&lt;string&gt;, interop=&lt;string&gt;  
-    QSVEnc/VCEEnc とのCLI互換のため受け付けるが、NVEnc では推論デバイスや転送方式の選択には使用しない。推論はエンコードに使用する CUDA デバイスに紐づき、host-readback 経路を使用する。
+    QSVEnc/VCEEncとのCLI互換のため受け付けるが、NVEncでは推論デバイスや転送方式の選択には使用しない。推論はエンコードに使用するCUDAデバイスに紐づく。前後処理はCUDAで行い、共有GPUテンソルによる推論を優先する。共有推論を利用できない場合は、floatテンソルのみをホスト経由で転送する。
 
 - **使用可能なモデル名一覧**
 
@@ -4616,6 +4623,7 @@ ONNXモデルを使うデインターレースフィルタ。モデルは `onnx_
 
 `stdeint` と `stdeint_fast` は ST-DeInt（3ch入力、半分の高さの6ch出力）、`DDD` は DDD（3フィールドを転置した9ch入力、3ch出力）の登録名。`mode=bob` は入力1フレームから2枚のプログレッシブフレームを出力してフレームレートを2倍にし、`mode=normal` は表示順で先のフィールドを基準に1枚出力する。TFF/BFFのフィールド順を維持し、プログレッシブ入力はニューラル推論せずパススルーする。
 
+
 入力は8bit YUV420のみで、高さは4以上の偶数である必要がある。推論にはONNX RuntimeのCUDAまたはTensorRT execution providerを使用する。DDDはテンソルのpackと出力weaveをホストメモリで行い、推論自体はGPUで実行する。
 
 - **パラメータ**
@@ -4632,12 +4640,32 @@ ONNXモデルを使うデインターレースフィルタ。モデルは `onnx_
   - colorrange=&lt;string&gt; (デフォルト: auto)  
     入力色域。auto / limited (tv) / full (pc)。
 
-ST-DeIntとDDDのモデルファイルはNVEncにもHWEnc-onnx-modelsのリリースアーカイブにも含まれない。権利条件とライセンスを確認してモデルを別途生成または配置し、[HWEnc-onnx-models リポジトリ](https://github.com/rigaya/HWEnc-onnx-models)の `run_all.py` で `onnx_deint_models.json` を生成すること。
+DDDとvhs-restoreのモデル・ライセンス・`onnx_deint_models.json`は、[HWEnc-onnx-models](https://github.com/rigaya/HWEnc-onnx-models)のデインターレース用アーカイブに収録する。ST-DeIntはライセンスが未確定のため標準の取得・生成・配布対象に含めない。
 
 ```
 --vpp-onnx-model-dir C:\models\HWEnc-onnx-models
---vpp-onnx-deint model=stdeint,mode=bob,precision=fp32
 --vpp-onnx-deint model=DDD,mode=normal,precision=auto
+```
+
+VHS修復モデルはこのオプションでは使用できない。[`--vpp-vhs-restore`](#--vpp-vhs-restore-param1value1param2value2)を使用すること。
+
+### --vpp-vhs-restore [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...
+PAL/SECAM向けのVHS修復モデルを適用し、その後にGPU版Bwdifでデインターレースする。修復モデル自体は欠落フィールドを生成するデインターレースモデルではない。`--vpp-onnx-deint`および他のデインターレースフィルターとは併用できない。
+
+偶数行のフィールドを上段、奇数行を下段へ配置して推論し、元の行順へ戻してからBwdifを適用する。ノイズ除去は追加しない。映像の並べ替え・推論・補間は共有CUDA経路で実行し、ホスト経路へフォールバックしない。
+
+入力は8bit YUV420、高さは4の倍数。TFF/BFFを維持し、Bwdifの前後フレーム参照により1フレーム遅延する。プログレッシブ入力は修復せず、bobでは2枚に複製して出力する。
+
+- model=&lt;string&gt;（必須）：`vhs_restore_pal`または`vhs_restore_secam`。モデル配置先は[`--vpp-onnx-model-dir`](#--vpp-onnx-model-dir-string)で指定する。
+- enable=&lt;bool&gt;：true（デフォルト）/ false。
+- mode=&lt;string&gt;：bob（デフォルト、倍フレームレート）/ normal（元のフレームレート）。
+- precision=&lt;string&gt;：fp32（デフォルト）/ auto。
+- colormatrix=&lt;string&gt;：auto（デフォルト）/ auto_res / bt709 / smpte170m / bt470bg / bt2020nc。
+- colorrange=&lt;string&gt;：auto（デフォルト）/ limited（tv）/ full（pc）。
+
+```
+--vpp-onnx-model-dir C:\models\HWEnc-onnx-models
+--vpp-vhs-restore model=vhs_restore_pal,mode=bob,precision=fp32
 ```
 
 ### --vpp-onnx-model-dir &lt;string&gt;
@@ -4647,7 +4675,7 @@ ST-DeIntとDDDのモデルファイルはNVEncにもHWEnc-onnx-modelsのリリ�
 
 モデルファイルは [https://github.com/rigaya/HWEnc-onnx-models/releases](https://github.com/rigaya/HWEnc-onnx-models/releases) からダウンロードできる。zipファイルを任意のディレクトリに展開し、そのディレクトリを指定する。
 
-リリースアーカイブにはST-DeInt/DDDのモデルファイルとデインターレース用マニフェストは含まれない。これらは別途生成・配置し、権利条件とライセンスを確認したうえで、`run_all.py` で `onnx_deint_models.json` を生成してから `--vpp-onnx-deint` を使用すること。
+`--vpp-onnx-deint`と`--vpp-vhs-restore`では、デインターレース用アーカイブを展開したルートディレクトリを指定する。`vhs_restore_pal`/`vhs_restore_secam`とDDDは同梱の`onnx_deint_models.json`から解決する。
 
 このオプションはモデルファイルの場所のみを指定する。ONNX Runtime GPU版、CUDA runtime、cuDNN、TensorRTなどのDLLは、別途 `PATH` または `NVEncC64.exe` と同じフォルダから見えるようにする必要がある。
 
@@ -4658,12 +4686,12 @@ ST-DeIntとDDDのモデルファイルはNVEncにもHWEnc-onnx-modelsのリリ�
 ### --vpp-onnx-cache-dir &lt;string&gt;
 TensorRTエンジンのキャッシュ先ディレクトリを指定する。
 
-未指定時はキャッシュを無効にする。初回実行ではエンジンを構築し、同じモデル内容・精度・入力形状・実行環境を使用する以降の実行ではキャッシュを読み込んで起動時間を大幅に短縮できる。
+未指定時はユーザー単位の既定キャッシュを使用する (Windows: `%LOCALAPPDATA%\NVEnc\onnx`、Linux: `$XDG_CACHE_HOME/nvenc/onnx` または `~/.cache/nvenc/onnx`)。`provider=auto` / `provider=tensorrt` は TensorRT を使うため、既定でも初回実行でエンジンを構築し、同じモデル内容・精度・入力形状・実行環境を使う以降の実行ではキャッシュを読み込んで起動時間を大幅に短縮できる。`provider=cuda` を指定すれば TensorRT は使われない。
 
 キャッシュはNVEncのバージョンとrevision、ONNX Runtimeのバージョン、CUDAドライバAPIのバージョン、GPUごとに別ディレクトリへ保存する。TensorRTのバージョン不一致はTensorRT自身のengine互換性検証で検出し、該当engineを1回だけ自動再構築する。同じ実行環境ではモデル間でtiming cacheを共有する。古い環境用ディレクトリは自動削除しない。
 
 ```
---vpp-onnx-cache-dir C:\models\HWEnc-onnx-cache
+--vpp-onnx-cache-dir C:\models\NVEnc-onnx-cache
 ```
 
 ### --vpp-rife-ov [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

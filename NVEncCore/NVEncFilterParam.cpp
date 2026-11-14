@@ -251,9 +251,17 @@ int parse_one_vppnv_option(const TCHAR* option_name, const TCHAR* strInput[], in
         for (size_t ielem = 0; ielem < _countof(paramsResizeLibPlacebo); ielem++) {
             paramListResizeLibPlacebo.push_back(paramsResizeLibPlacebo[ielem]);
         }
-        std::vector<std::string> paramList = paramListResizeLibPlacebo;
+        // libplacebo無効時は受理しないpl-*を候補から除き、algoだけは残す。
+        std::vector<std::string> paramList;
+        for (const auto& prm : paramListResizeLibPlacebo) {
+            if (ENABLE_LIBPLACEBO || prm == "algo") paramList.push_back(prm);
+        }
         for (size_t ielem = 0; ielem < _countof(paramsResizeNVEnc); ielem++) {
             paramList.push_back(paramsResizeNVEnc[ielem]);
+        }
+
+        for (const auto* param : paramsResizeDpid) {
+            paramList.push_back(param);
         }
 
         for (const auto& param : split(strInput[i], _T(","))) {
@@ -373,6 +381,13 @@ int parse_one_vppnv_option(const TCHAR* option_name, const TCHAR* strInput[], in
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
+                    continue;
+                }
+                // DPIDのパラメータは共通パーサーへ渡し、値の検証と設定を一元化する。
+                if (std::any_of(std::begin(paramsResizeDpid), std::end(paramsResizeDpid), [param_arg](const char* str) {
+                    return param_arg == char_to_tstring(str);
+                    })) {
+                    ret = -1;
                     continue;
                 }
                 if (ENABLE_LIBPLACEBO && std::find_if(paramListResizeLibPlacebo.begin(), paramListResizeLibPlacebo.end(), [param_arg](const std::string& str) {

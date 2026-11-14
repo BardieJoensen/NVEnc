@@ -200,12 +200,12 @@ public:
     bool engineCacheLoadFailure = false;
     bool deviceIO = false;
     std::unique_ptr<Ort::MemoryInfo> deviceMemInfo;
-    std::unique_ptr<Ort::Value> deviceInput;
-    std::unique_ptr<Ort::Value> deviceOutput;
+    std::vector<Ort::Value> deviceInputs;
+    std::vector<Ort::Value> deviceOutputs;
     std::unique_ptr<Ort::IoBinding> ioBinding;
     std::unique_ptr<Ort::RunOptions> deviceRunOptions;
-    const float *boundInput = nullptr;
-    float *boundOutput = nullptr;
+    std::vector<const float *> boundInputs;
+    std::vector<float *> boundOutputs;
 };
 
 RGYOnnxRTCUDA::RGYOnnxRTCUDA() : m_impl(std::make_unique<Impl>()) {}
@@ -261,12 +261,12 @@ RGY_ERR RGYOnnxRTCUDA::initImpl(const tstring &modelPath, const int deviceID, co
         I.engineCacheLoadFailure = false;
         I.deviceIO = false;
         I.deviceMemInfo.reset();
-        I.deviceInput.reset();
-        I.deviceOutput.reset();
+        I.deviceInputs.clear();
+        I.deviceOutputs.clear();
         I.ioBinding.reset();
         I.deviceRunOptions.reset();
-        I.boundInput = nullptr;
-        I.boundOutput = nullptr;
+        I.boundInputs.clear();
+        I.boundOutputs.clear();
         I.lastError.clear();
         auto cudaerr = selectCudaDevice(I.deviceID);
         if (cudaerr != cudaSuccess) {
@@ -278,144 +278,188 @@ RGY_ERR RGYOnnxRTCUDA::initImpl(const tstring &modelPath, const int deviceID, co
         if (!I.env)   I.env   = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "nvenc-onnx");
         if (!I.alloc) I.alloc = std::make_unique<Ort::AllocatorWithDefaultOptions>();
 
-        Ort::SessionOptions opts;
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        // 推論時の実形状とメモリパターンの計画が食い違うモデルでは、CUDAの
-        // reduction処理が不正な一時バッファを参照するため、メモリパターンを無効化する。
-        opts.DisableMemPattern();
-
         // Bind inference to the CUDA device ordinal NVEnc selected. TensorRT, when
         // requested, layers on top of CUDA (ORT requires the CUDA EP as the fallback
         // for any op TensorRT cannot run), so append TensorRT first, then CUDA.
-        const bool wantTensorRT = (provider == RGYOnnxRTProvider::TensorRT);
+        //
+        // provider=auto は TensorRT を優先する (fp16 と kernel fusion で大きく速くなるため)。
+        // TensorRT 未導入・このモデルの engine が作れない環境では、セッション作り直しで
+        // CUDA 単独へフォールバックする。engine cache が効いていた場合は、壊れた cache が
+        // 原因の可能性が高いので init() 側の cache クリア再試行に任せる。
+        const bool wantTensorRT = (provider == RGYOnnxRTProvider::TensorRT || provider == RGYOnnxRTProvider::Auto);
+        const bool allowCudaFallback = (provider == RGYOnnxRTProvider::Auto);
         auto& ort = onnxRuntime();
         bool tensorRTAttached = false;
-        if (wantTensorRT) {
-            tstring tensorRTV2Error;
-            const auto& api = Ort::GetApi();
-            if (api.CreateTensorRTProviderOptions != nullptr
-                && api.UpdateTensorRTProviderOptions != nullptr
-                && api.UpdateTensorRTProviderOptionsWithValue != nullptr
-                && api.SessionOptionsAppendExecutionProvider_TensorRT_V2 != nullptr) {
-                try {
-                    const auto precLower = tolowercase(precision);
-                    const bool useFP16 = (precLower == _T("auto") || precLower == _T("fp16") || precLower == _T("f16"));
-                    Ort::TensorRTProviderOptions trtOptions;
-                    std::unordered_map<std::string, std::string> optionValues = {
-                        { "device_id", std::to_string(deviceID) },
-                        { "trt_fp16_enable", useFP16 ? "1" : "0" }
-                    };
-                    if (userComputeStream != nullptr) {
-                        optionValues["has_user_compute_stream"] = "1";
-                    }
-                    if (!cacheDir.empty()) {
-                        // ORT reuses a cached engine whenever its filename hash matches, but that
-                        // hash covers neither the model weights nor the input shape: the same model
-                        // at another resolution, or a re-exported model under the same name, maps to
-                        // the same cache file and the stale engine fails the session (or worse, runs
-                        // with the old weights). Key a subdirectory on everything a TensorRT engine
-                        // is actually specific to: model content, WxH, precision, GPU (SM + name).
-                        cudaDeviceProp prop;
-                        memset(&prop, 0, sizeof(prop));
-                        cudaGetDeviceProperties(&prop, deviceID);
-                        const auto keyDirName = strsprintf(_T("trt_m%016llx_%dx%d_%s"),
-                            (unsigned long long)fnv1a64File(modelPath), width, height,
-                            useFP16 ? _T("fp16") : _T("fp32"));
-                        // NVEnc・ORT・CUDAドライバAPI・GPUの環境が変わった場合は、
-                        // TensorRTに古いキャッシュを渡さず別の親ディレクトリを使う。
-                        const auto environmentDir = cacheDir + _T("/") + tensorRTCacheEnvironment(prop);
-                        const auto engineCacheDir = environmentDir + _T("/") + keyDirName;
-                        const auto timingCacheDir = environmentDir + _T("/trt_timing");
-                        const bool engineCacheCreated = CreateDirectoryRecursive(engineCacheDir.c_str());
-                        const bool timingCacheCreated = CreateDirectoryRecursive(timingCacheDir.c_str());
-                        if (rgy_directory_exists(engineCacheDir)) {
-                            optionValues["trt_engine_cache_enable"] = "1";
-                            optionValues["trt_engine_cache_path"] = tchar_to_string(engineCacheDir, CP_UTF8);
-                            I.engineCacheDir = engineCacheDir;
-                            std::error_code ec;
-                            for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::path(engineCacheDir), ec)) {
-                                if (entry.is_regular_file(ec) && entry.path().extension() == std::filesystem::path(_T(".engine"))) {
-                                    I.engineCacheHadFiles = true;
-                                    break;
-                                }
-                            }
-                        } else if (!engineCacheCreated) {
-                            I.lastError = _T("TensorRT engine cacheディレクトリを作成できないため、キャッシュを無効にしました: ") + engineCacheDir;
-                        }
-                        if (rgy_directory_exists(timingCacheDir)) {
-                            // kernel tactic timings; keyed per compute capability inside the cache and
-                            // shared across models, so cold engine builds on this GPU get much shorter
-                            optionValues["trt_timing_cache_enable"] = "1";
-                            optionValues["trt_timing_cache_path"] = tchar_to_string(timingCacheDir, CP_UTF8);
-                        } else if (!timingCacheCreated) {
-                            const auto timingError = _T("TensorRT timing cacheディレクトリを作成できないため、timing cacheを無効にしました: ") + timingCacheDir;
-                            I.lastError += (I.lastError.empty() ? tstring() : _T(" ")) + timingError;
-                        }
-                    }
-                    trtOptions.Update(optionValues);
-                    if (userComputeStream != nullptr) {
-                        trtOptions.UpdateWithValue("user_compute_stream", userComputeStream);
-                    }
-                    opts.AppendExecutionProvider_TensorRT_V2(*trtOptions);
-                    tensorRTAttached = true;
-                    I.provider = _T("tensorrt");
-                    I.precision = useFP16 ? _T("f16") : _T("f32");
-                } catch (const Ort::Exception &e) {
-                    tensorRTV2Error = tstring(_T("TensorRT V2 provider options failed: ")) + char_to_tstring(e.what());
-                    I.engineCacheDir.clear();
-                    I.engineCacheHadFiles = false;
-                }
-            } else {
-                tensorRTV2Error = _T("TensorRT V2 provider options are unavailable.");
-            }
-            if (!tensorRTAttached && ort.p_OrtSessionOptionsAppendExecutionProviderTensorRT()) {
-                OrtStatus *stTrt = ort.p_OrtSessionOptionsAppendExecutionProviderTensorRT()(static_cast<OrtSessionOptions*>(opts), deviceID);
-                if (stTrt == nullptr) {
-                    tensorRTAttached = true;
-                    I.provider = _T("tensorrt");
-                    I.precision = _T("f32");
-                    I.lastError = tensorRTV2Error;
-                } else {
-                    const auto legacyError = tstring(_T("AppendExecutionProvider_Tensorrt failed: "))
-                        + char_to_tstring(Ort::GetApi().GetErrorMessage(stTrt));
-                    Ort::GetApi().ReleaseStatus(stTrt);
-                    I.lastError = tensorRTV2Error.empty() ? legacyError : tensorRTV2Error + _T(" ") + legacyError;
-                }
-            }
-            if (!tensorRTAttached && !ort.p_OrtSessionOptionsAppendExecutionProviderTensorRT()) {
-                I.lastError = tensorRTV2Error.empty()
-                    ? _T("TensorRT execution provider is unavailable.")
-                    : tensorRTV2Error + _T(" TensorRT legacy provider is unavailable.");
-            }
-        }
-        if (userComputeStream != nullptr) {
-            try {
-                Ort::CUDAProviderOptions cudaOptions;
-                cudaOptions.Update({
-                    { "device_id", std::to_string(deviceID) },
-                    { "has_user_compute_stream", "1" }
-                });
-                cudaOptions.UpdateWithValue("user_compute_stream", userComputeStream);
-                opts.AppendExecutionProvider_CUDA_V2(*cudaOptions);
-                I.deviceIO = true;
-            } catch (const Ort::Exception &e) {
-                I.lastError = tstring(_T("CUDA V2 provider options failed: ")) + char_to_tstring(e.what());
-                I.deviceIO = false;
-            }
-        }
-        if (!I.deviceIO) {
-            OrtStatus *stCuda = ort.p_OrtSessionOptionsAppendExecutionProviderCUDA()(static_cast<OrtSessionOptions*>(opts), deviceID);
-            if (stCuda != nullptr) {
-                errMessage = tstring(_T("AppendExecutionProvider_CUDA failed: "))
-                           + char_to_tstring(Ort::GetApi().GetErrorMessage(stCuda));
-                Ort::GetApi().ReleaseStatus(stCuda);
-                return RGY_ERR_UNSUPPORTED;
-            }
-        }
+        tstring cudaAttachError;
 
-        initStage = (tensorRTAttached && I.engineCacheHadFiles) ? InitStage::TensorRTSessionCreate : InitStage::Other;
-        I.session = std::make_unique<Ort::Session>(*I.env, modelPath.c_str(), opts);
-        initStage = InitStage::Other;
+        auto appendCudaProvider = [&](Ort::SessionOptions &sessionOptions) -> bool {
+            if (userComputeStream != nullptr) {
+                try {
+                    Ort::CUDAProviderOptions cudaOptions;
+                    cudaOptions.Update({
+                        { "device_id", std::to_string(deviceID) },
+                        { "has_user_compute_stream", "1" }
+                    });
+                    cudaOptions.UpdateWithValue("user_compute_stream", userComputeStream);
+                    sessionOptions.AppendExecutionProvider_CUDA_V2(*cudaOptions);
+                    I.deviceIO = true;
+                    return true;
+                } catch (const Ort::Exception &e) {
+                    I.lastError = tstring(_T("CUDA V2 provider options failed: ")) + char_to_tstring(e.what());
+                    I.deviceIO = false;
+                    return false;
+                }
+            }
+            OrtStatus *stCuda = ort.p_OrtSessionOptionsAppendExecutionProviderCUDA()(static_cast<OrtSessionOptions*>(sessionOptions), deviceID);
+            if (stCuda != nullptr) {
+                cudaAttachError = tstring(_T("AppendExecutionProvider_CUDA failed: "))
+                                + char_to_tstring(Ort::GetApi().GetErrorMessage(stCuda));
+                Ort::GetApi().ReleaseStatus(stCuda);
+                return false;
+            }
+            return true;
+        };
+
+        auto createSession = [&](bool withTensorRT) -> std::unique_ptr<Ort::Session> {
+            Ort::SessionOptions opts;
+            opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            // 推論時の実形状とメモリパターンの計画が食い違うモデルでは、CUDAの
+            // reduction処理が不正な一時バッファを参照するため、メモリパターンを無効化する。
+            opts.DisableMemPattern();
+            tensorRTAttached = false;
+            if (withTensorRT) {
+                tstring tensorRTV2Error;
+                const auto& api = Ort::GetApi();
+                if (api.CreateTensorRTProviderOptions != nullptr
+                    && api.UpdateTensorRTProviderOptions != nullptr
+                    && api.UpdateTensorRTProviderOptionsWithValue != nullptr
+                    && api.SessionOptionsAppendExecutionProvider_TensorRT_V2 != nullptr) {
+                    try {
+                        const auto precLower = tolowercase(precision);
+                        const bool useFP16 = (precLower == _T("auto") || precLower == _T("fp16") || precLower == _T("f16"));
+                        Ort::TensorRTProviderOptions trtOptions;
+                        std::unordered_map<std::string, std::string> optionValues = {
+                            { "device_id", std::to_string(deviceID) },
+                            { "trt_fp16_enable", useFP16 ? "1" : "0" }
+                        };
+                        if (userComputeStream != nullptr) {
+                            optionValues["has_user_compute_stream"] = "1";
+                        }
+                        if (!cacheDir.empty()) {
+                            // ORT reuses a cached engine whenever its filename hash matches, but that
+                            // hash covers neither the model weights nor the input shape: the same model
+                            // at another resolution, or a re-exported model under the same name, maps to
+                            // the same cache file and the stale engine fails the session (or worse, runs
+                            // with the old weights). Key a subdirectory on everything a TensorRT engine
+                            // is actually specific to: model content, WxH, precision, GPU (SM + name).
+                            cudaDeviceProp prop;
+                            memset(&prop, 0, sizeof(prop));
+                            cudaGetDeviceProperties(&prop, deviceID);
+                            const auto keyDirName = strsprintf(_T("trt_m%016llx_%dx%d_%s"),
+                                (unsigned long long)fnv1a64File(modelPath), width, height,
+                                useFP16 ? _T("fp16") : _T("fp32"));
+                            // NVEnc・ORT・CUDAドライバAPI・GPUの環境が変わった場合は、
+                            // TensorRTに古いキャッシュを渡さず別の親ディレクトリを使う。
+                            const auto environmentDir = cacheDir + _T("/") + tensorRTCacheEnvironment(prop);
+                            const auto engineCacheDir = environmentDir + _T("/") + keyDirName;
+                            const auto timingCacheDir = environmentDir + _T("/trt_timing");
+                            const bool engineCacheCreated = CreateDirectoryRecursive(engineCacheDir.c_str());
+                            const bool timingCacheCreated = CreateDirectoryRecursive(timingCacheDir.c_str());
+                            if (rgy_directory_exists(engineCacheDir)) {
+                                optionValues["trt_engine_cache_enable"] = "1";
+                                optionValues["trt_engine_cache_path"] = tchar_to_string(engineCacheDir, CP_UTF8);
+                                I.engineCacheDir = engineCacheDir;
+                                std::error_code ec;
+                                for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::path(engineCacheDir), ec)) {
+                                    if (entry.is_regular_file(ec) && entry.path().extension() == std::filesystem::path(_T(".engine"))) {
+                                        I.engineCacheHadFiles = true;
+                                        break;
+                                    }
+                                }
+                            } else if (!engineCacheCreated) {
+                                I.lastError = _T("TensorRT engine cacheディレクトリを作成できないため、キャッシュを無効にしました: ") + engineCacheDir;
+                            }
+                            if (rgy_directory_exists(timingCacheDir)) {
+                                // kernel tactic timings; keyed per compute capability inside the cache and
+                                // shared across models, so cold engine builds on this GPU get much shorter
+                                optionValues["trt_timing_cache_enable"] = "1";
+                                optionValues["trt_timing_cache_path"] = tchar_to_string(timingCacheDir, CP_UTF8);
+                            } else if (!timingCacheCreated) {
+                                const auto timingError = _T("TensorRT timing cacheディレクトリを作成できないため、timing cacheを無効にしました: ") + timingCacheDir;
+                                I.lastError += (I.lastError.empty() ? tstring() : _T(" ")) + timingError;
+                            }
+                        }
+                        trtOptions.Update(optionValues);
+                        if (userComputeStream != nullptr) {
+                            trtOptions.UpdateWithValue("user_compute_stream", userComputeStream);
+                        }
+                        opts.AppendExecutionProvider_TensorRT_V2(*trtOptions);
+                        tensorRTAttached = true;
+                        I.provider = _T("tensorrt");
+                        I.precision = useFP16 ? _T("f16") : _T("f32");
+                    } catch (const Ort::Exception &e) {
+                        tensorRTV2Error = tstring(_T("TensorRT V2 provider options failed: ")) + char_to_tstring(e.what());
+                        I.engineCacheDir.clear();
+                        I.engineCacheHadFiles = false;
+                    }
+                } else {
+                    tensorRTV2Error = _T("TensorRT V2 provider options are unavailable.");
+                }
+                if (!tensorRTAttached && ort.p_OrtSessionOptionsAppendExecutionProviderTensorRT()) {
+                    OrtStatus *stTrt = ort.p_OrtSessionOptionsAppendExecutionProviderTensorRT()(static_cast<OrtSessionOptions*>(opts), deviceID);
+                    if (stTrt == nullptr) {
+                        tensorRTAttached = true;
+                        I.provider = _T("tensorrt");
+                        I.precision = _T("f32");
+                        I.lastError = tensorRTV2Error;
+                    } else {
+                        const auto legacyError = tstring(_T("AppendExecutionProvider_Tensorrt failed: "))
+                            + char_to_tstring(Ort::GetApi().GetErrorMessage(stTrt));
+                        Ort::GetApi().ReleaseStatus(stTrt);
+                        I.lastError = tensorRTV2Error.empty() ? legacyError : tensorRTV2Error + _T(" ") + legacyError;
+                    }
+                }
+                if (!tensorRTAttached && !ort.p_OrtSessionOptionsAppendExecutionProviderTensorRT()) {
+                    I.lastError = tensorRTV2Error.empty()
+                        ? _T("TensorRT execution provider is unavailable.")
+                        : tensorRTV2Error + _T(" TensorRT legacy provider is unavailable.");
+                }
+            }
+            if (!appendCudaProvider(opts)) {
+                return nullptr;
+            }
+            initStage = (tensorRTAttached && I.engineCacheHadFiles) ? InitStage::TensorRTSessionCreate : InitStage::Other;
+            auto session = std::make_unique<Ort::Session>(*I.env, modelPath.c_str(), opts);
+            initStage = InitStage::Other;
+            return session;
+        };
+
+        tstring tensorRTSessionError;
+        try {
+            // engine cache が効いていた場合は、engine 自体が壊れている可能性が高い。
+            // その場合は init() が cache を消してもう一度ここを実行するので、
+            // フォールバックは cache クリア後の失敗時に行う。
+            I.session = createSession(wantTensorRT);
+        } catch (const Ort::Exception &) {
+            if (!allowCudaFallback || !tensorRTAttached || I.engineCacheHadFiles) {
+                throw;
+            }
+        }
+        if (!I.session && cudaAttachError.empty()) {
+            tensorRTSessionError = I.lastError.empty() ? _T("TensorRT session creation failed.") : I.lastError;
+            // TensorRT 単独では組めなかった。CUDA だけで組み直す (精度も fp32 に戻る)。
+            I.provider = _T("cuda");
+            I.precision = _T("f32");
+            I.engineCacheDir.clear();
+            I.engineCacheHadFiles = false;
+            I.deviceIO = false;
+            I.lastError = _T("TensorRT provider was unusable, fell back to CUDA: ") + tensorRTSessionError;
+            I.session = createSession(false);
+        }
+        if (!I.session) {
+            errMessage = cudaAttachError.empty() ? _T("ONNX session creation failed.") : cudaAttachError;
+            return RGY_ERR_UNSUPPORTED;
+        }
 
         if (I.session->GetInputCount() < 1 || I.session->GetOutputCount() < 1) {
             errMessage = _T("model has no input/output tensor.");
@@ -565,7 +609,15 @@ RGY_ERR RGYOnnxRTCUDA::inferMulti(const std::vector<const float *> &inputs, cons
 }
 
 RGY_ERR RGYOnnxRTCUDA::inferDevice(const float *inDevice, float *outDevice) {
+    if (m_impl->inNames.size() != 1 || m_impl->outNames.size() != 1) return RGY_ERR_INVALID_PARAM;
+    return inferMultiDevice({ inDevice }, { outDevice });
+}
+
+RGY_ERR RGYOnnxRTCUDA::inferMultiDevice(const std::vector<const float *> &inputs, const std::vector<float *> &outputs) {
     if (!m_impl->session || !m_impl->deviceIO) return RGY_ERR_UNSUPPORTED;
+    if (inputs.size() != m_impl->inNames.size() || outputs.size() != m_impl->outNames.size()) return RGY_ERR_INVALID_PARAM;
+    for (const auto ptr : inputs) if (ptr == nullptr) return RGY_ERR_NULL_PTR;
+    for (const auto ptr : outputs) if (ptr == nullptr) return RGY_ERR_NULL_PTR;
     CudaContextRestorer contextRestorer;
     try {
         auto &I = *m_impl;
@@ -576,24 +628,38 @@ RGY_ERR RGYOnnxRTCUDA::inferDevice(const float *inDevice, float *outDevice) {
             return RGY_ERR_CUDA;
         }
         cudaGetLastError();
-        std::vector<int64_t> inDims  = { 1, I.inC,  I.inH,  I.inW };
-        std::vector<int64_t> outDims = { 1, I.outC, I.outH, I.outW };
-        const size_t inCount  = (size_t)I.inC  * I.inH  * I.inW;
-        const size_t outCount = (size_t)I.outC * I.outH * I.outW;
-        if (!I.ioBinding || I.boundInput != inDevice || I.boundOutput != outDevice) {
+        if (!I.ioBinding || I.boundInputs != inputs || I.boundOutputs != outputs) {
+            // 各ポートの形状と名前を維持し、ポインタが変わったときだけ束縛を作り直す。
+            I.ioBinding.reset();
+            I.deviceInputs.clear();
+            I.deviceOutputs.clear();
             I.deviceMemInfo = std::make_unique<Ort::MemoryInfo>("Cuda", OrtDeviceAllocator, I.deviceID, OrtMemTypeDefault);
-            I.deviceInput = std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(*I.deviceMemInfo,
-                const_cast<float *>(inDevice), inCount, inDims.data(), inDims.size()));
-            I.deviceOutput = std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(*I.deviceMemInfo,
-                outDevice, outCount, outDims.data(), outDims.size()));
-            I.ioBinding = std::make_unique<Ort::IoBinding>(*I.session);
-            I.ioBinding->BindInput(I.inName.c_str(), *I.deviceInput);
-            I.ioBinding->BindOutput(I.outName.c_str(), *I.deviceOutput);
+            I.deviceInputs.reserve(inputs.size());
+            I.deviceOutputs.reserve(outputs.size());
+            for (size_t i = 0; i < inputs.size(); i++) {
+                const std::array<int64_t, 4> dims = { 1, I.inCs[i], I.inHs[i], I.inWs[i] };
+                const size_t count = (size_t)I.inCs[i] * I.inHs[i] * I.inWs[i];
+                I.deviceInputs.emplace_back(Ort::Value::CreateTensor<float>(*I.deviceMemInfo,
+                    const_cast<float *>(inputs[i]), count, dims.data(), dims.size()));
+            }
+            for (size_t i = 0; i < outputs.size(); i++) {
+                const std::array<int64_t, 4> dims = { 1, I.outCs[i], I.outHs[i], I.outWs[i] };
+                const size_t count = (size_t)I.outCs[i] * I.outHs[i] * I.outWs[i];
+                I.deviceOutputs.emplace_back(Ort::Value::CreateTensor<float>(*I.deviceMemInfo,
+                    outputs[i], count, dims.data(), dims.size()));
+            }
+            auto binding = std::make_unique<Ort::IoBinding>(*I.session);
+            for (size_t i = 0; i < inputs.size(); i++) binding->BindInput(I.inNames[i].c_str(), I.deviceInputs[i]);
+            for (size_t i = 0; i < outputs.size(); i++) binding->BindOutput(I.outNames[i].c_str(), I.deviceOutputs[i]);
             I.deviceRunOptions = std::make_unique<Ort::RunOptions>();
-            I.boundInput = inDevice;
-            I.boundOutput = outDevice;
+            I.boundInputs = inputs;
+            I.boundOutputs = outputs;
+            I.ioBinding = std::move(binding);
         }
+        // provider内部の転送ストリームも待ち、束縛済みテンソルの前後処理と順序を揃える。
+        I.ioBinding->SynchronizeInputs();
         I.session->Run(*I.deviceRunOptions, *I.ioBinding);
+        I.ioBinding->SynchronizeOutputs();
     } catch (const Ort::Exception &e) {
         m_impl->lastError = char_to_tstring(e.what());
         return RGY_ERR_UNKNOWN;
@@ -644,6 +710,7 @@ RGY_ERR RGYOnnxRTCUDA::init(const tstring &, const int, const RGYOnnxRTProvider,
 RGY_ERR RGYOnnxRTCUDA::infer(const float *, float *) { return RGY_ERR_UNSUPPORTED; }
 RGY_ERR RGYOnnxRTCUDA::inferMulti(const std::vector<const float *> &, const std::vector<float *> &) { return RGY_ERR_UNSUPPORTED; }
 RGY_ERR RGYOnnxRTCUDA::inferDevice(const float *, float *) { return RGY_ERR_UNSUPPORTED; }
+RGY_ERR RGYOnnxRTCUDA::inferMultiDevice(const std::vector<const float *> &, const std::vector<float *> &) { return RGY_ERR_UNSUPPORTED; }
 bool RGYOnnxRTCUDA::deviceIOAvailable() const { return false; }
 int RGYOnnxRTCUDA::inChannels()  const { return 0; }
 int RGYOnnxRTCUDA::inputCount() const { return 0; }
