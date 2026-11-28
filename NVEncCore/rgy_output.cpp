@@ -28,6 +28,9 @@
 #include "rgy_output.h"
 #include "rgy_filesystem.h"
 #include "rgy_bitstream.h"
+#if ENABLE_PROBE_BUILD
+#include "rgy_probe_cli.h"
+#endif
 #include "rgy_language.h"
 #include "convert_csp.h"
 #include "rgy_parallel_enc.h"
@@ -218,7 +221,36 @@ RGY_ERR RGYOutput::readRawDebug(RGYBitstream *pBitstream) {
     return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
+RGY_ERR RGYOutput::InitVideoBsf([[maybe_unused]] const VideoInfo *videoOutputInfo) {
+#if ENABLE_PROBE_BUILD
+    // 診断では符号化が成功するかを確認するため、出力補正に使うビットストリームフィルタを省く。
+    return RGY_ERR_NONE;
+#else
+    // フィルタが不要な出力では、遅延ロードされるライブラリを呼ばずに初期化を終える。
+    const bool needsMetadataFilter = (ENCODER_NVENC
+        && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC)
+        && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0)
+        || (ENCODER_QSV
+            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1)
+            && videoOutputInfo->vui.chromaloc != 0)
+        || (ENCODER_VCEENC // VCEEncの場合、常に上書き
+            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1))
+        || (ENCODER_MPP
+            && ((videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC) // HEVCの時は常に上書き)
+                || (videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0
+                    || (videoOutputInfo->vui.format != 5
+                        || videoOutputInfo->vui.colorprim != 2
+                        || videoOutputInfo->vui.transfer != 2
+                        || videoOutputInfo->vui.matrix != 2
+                        || videoOutputInfo->vui.chromaloc != 0))));
+    if (!needsMetadataFilter) {
+        return RGY_ERR_NONE;
+    }
+    if (!check_avcodec_dll()) {
+        AddMessage(RGY_LOG_ERROR, error_mes_avcodec_dll_not_found());
+        return RGY_ERR_NULL_PTR;
+    }
+
     // bsfの作成
     std::unique_ptr<AVCodecParameters, RGYAVDeleter<AVCodecParameters>> codecpar(avcodec_parameters_alloc(), RGYAVDeleter<AVCodecParameters>(avcodec_parameters_free));
 
@@ -244,22 +276,7 @@ RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
     std::vector<std::unique_ptr<AVBSFContext, RGYAVDeleter<AVBSFContext>>> bsfList;
 
     // VUI情報設定用
-    if ((ENCODER_NVENC
-        && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC)
-        && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0)
-        || (ENCODER_QSV
-            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1)
-            && videoOutputInfo->vui.chromaloc != 0)
-        || (ENCODER_VCEENC // VCEEncの場合、常に上書き
-            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1))
-        || (ENCODER_MPP
-            && ((videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC) // HEVCの時は常に上書き)
-                || (videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0
-                    || (videoOutputInfo->vui.format != 5
-                        || videoOutputInfo->vui.colorprim != 2
-                        || videoOutputInfo->vui.transfer != 2
-                        || videoOutputInfo->vui.matrix != 2
-                        || videoOutputInfo->vui.chromaloc != 0))))) {
+    {
         const char *bsf_name = nullptr;
         switch (videoOutputInfo->codec) {
         case RGY_CODEC_H264: bsf_name = "h264_metadata"; break;
@@ -387,6 +404,7 @@ RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
         m_bsf = std::make_unique<RGYOutputBSF>(bsfc, videoOutputInfo->codec, m_strWriterName, m_printMes);
     }
     return RGY_ERR_NONE;
+#endif
 }
 
 template<typename T>
@@ -1114,6 +1132,45 @@ RGY_ERR RGYOutputRaw::WriteNextOneFrame(RGYBitstream *pBitstream) {
     if (!m_qFirstProcessData) {
         const auto dataSize = _fwrite_nolock(pBitstream->data(), 1, pBitstream->size(), m_fDest.get());
         WRITE_CHECK(dataSize, pBitstream->size());
+#if ENABLE_PROBE_BUILD
+        if (rgy_probe::active()) {
+            WRITE_CHECK(std::fflush(m_fDest.get()), 0);
+            bool hasPayload = false;
+            bool showsExistingFrame = false;
+            switch (m_VideoOutputInfo.codec) {
+            case RGY_CODEC_H264: {
+                const auto units = get_parse_nal_unit_h264_func()(pBitstream->data(), dataSize);
+                hasPayload = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+                    return unit.type >= 1 && unit.type <= 5;
+                });
+                break;
+            }
+            case RGY_CODEC_HEVC: {
+                const auto units = get_parse_nal_unit_hevc_func()(pBitstream->data(), dataSize);
+                hasPayload = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+                    return unit.type <= 31;
+                });
+                break;
+            }
+            case RGY_CODEC_AV1: {
+                const auto units = parse_unit_av1(pBitstream->data(), dataSize);
+                for (const auto& unit : units) {
+                    const auto payloadOffset = static_cast<size_t>(unit->obu_offset);
+                    if (payloadOffset >= unit->unit_data.size()) {
+                        continue;
+                    }
+                    hasPayload |= unit->type == OBU_FRAME || unit->type == OBU_TILE_GROUP;
+                    // 既に圧縮済みのフレームの再表示も、表示フレームの1枚として数える。
+                    showsExistingFrame |= unit->type == OBU_FRAME_HEADER
+                        && (unit->unit_data[payloadOffset] & 0x80) != 0;
+                }
+                break;
+            }
+            default: break;
+            }
+            rgy_probe::add_output(hasPayload || showsExistingFrame ? 1 : 0, dataSize, hasPayload);
+        }
+#endif
         nBytesWritten += dataSize;
     }
 

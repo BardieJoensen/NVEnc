@@ -618,6 +618,7 @@ NVEncFilterDegrain::NVEncFilterDegrain() :
     m_degrainChroma(),
     m_degrainPel1(),
     m_degrainMotionSearchPrograms(),
+    m_analysisLumaCacheFrames(RGY_DEGRAIN_ANALYSIS_LUMA_CACHE_SIZE),
     m_analysis(),
     m_directAnalyzeResultSet(),
     m_boundAnalyzeResult(),
@@ -626,6 +627,7 @@ NVEncFilterDegrain::NVEncFilterDegrain() :
     m_pendingSceneChange(),
     m_sideDataBufferPool(std::make_shared<RGYDegrainBufferPool>()),
     m_sceneChangeReadbackSAD(),
+    m_sceneChangeReadbackPool(),
     m_sceneChangeCounts(),
     m_sceneChangeDisableMask(),
     m_sceneChangeReadbackSADIndex(0),
@@ -818,31 +820,13 @@ static RGYDegrainLevel1LumaKey degrainOwnedAnalysisLumaKey(const RGYDegrainAnaly
     return {};
 }
 
-RGY_ERR NVEncFilterDegrain::allocCacheFrames(const RGYFrameInfo &frameInfo, int cacheSize) {
-    bool reuse = (int)m_cacheFrames.size() == cacheSize;
-    for (const auto &frame : m_cacheFrames) {
-        if (!frame || cmpFrameInfoCspResolution(&frame->frame, &frameInfo)) {
-            reuse = false;
-            break;
-        }
-        for (int i = 0; i < RGY_CSP_PLANES[frame->frame.csp]; i++) {
-            if (frame->frame.ptr[i] == nullptr) {
-                reuse = false;
-                break;
-            }
-        }
-        if (!reuse) {
-            break;
-        }
-    }
-    if (reuse) {
+RGY_ERR NVEncFilterDegrain::allocCacheFrames(const RGYFrameInfo &frameInfo, int cacheSize, bool zeroCopy) {
+    m_cacheFrames.clear();
+    m_cacheFrames.resize(cacheSize);
+    // 借用できる入力が多いRTGMC等では、コピーが必要な枠だけを実行時に確保する。
+    if (zeroCopy) {
         return RGY_ERR_NONE;
     }
-
-    for (auto &frame : m_cacheFrames) {
-        frame.reset();
-    }
-    m_cacheFrames.resize(cacheSize);
     for (auto &frame : m_cacheFrames) {
         frame = std::make_unique<CUFrameBuf>(frameInfo);
         if (!frame || frame->alloc() != RGY_ERR_NONE) {
@@ -963,7 +947,7 @@ const RGYFrameInfo *NVEncFilterDegrain::cacheFrame(int frame) const {
 }
 
 int NVEncFilterDegrain::analysisCacheIndex(int frame) const {
-    return frame % RGY_DEGRAIN_ANALYSIS_LUMA_CACHE_SIZE;
+    return frame % m_analysisLumaCacheFrames;
 }
 
 bool NVEncFilterDegrain::useAnalysisLumaCache() const {
@@ -1213,6 +1197,9 @@ RGY_ERR NVEncFilterDegrain::pushCacheFrame(const RGYFrameInfo *pInputFrame, cuda
         if (zeroCopyOwner) {
             // 解析lumaやNR出力がdataListをコピーしても、baseを長期pinしない。
             clearInputOwner(zeroCopyRef);
+            if (m_cacheFrames[index]) {
+                m_cacheFrames[index]->frame.dataList.clear();
+            }
             m_cacheFrameRefs[index] = zeroCopyRef;
             m_cacheFrameOwners[index] = zeroCopyOwner;
             err = degrainRecordEvent(stream, event);
@@ -1225,7 +1212,18 @@ RGY_ERR NVEncFilterDegrain::pushCacheFrame(const RGYFrameInfo *pInputFrame, cuda
     }
     m_cacheFrameRefs[index] = RGYFrameInfo();
     m_cacheFrameOwners[index].reset();
-    auto pCacheFrame = &m_cacheFrames[index]->frame;
+    auto& cache = m_cacheFrames[index];
+    if (!cache) {
+        auto frame = std::make_unique<CUFrameBuf>(*pInputFrame);
+        frame->releasePtr();
+        err = frame->alloc();
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate degrain cache slot %d: %s.\n"), index, get_err_mes(err));
+            return err;
+        }
+        cache = std::move(frame);
+    }
+    auto pCacheFrame = &cache->frame;
     err = copyFrameAsync(pCacheFrame, pInputFrame, stream);
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy input to degrain cache slot %d: %s.\n"),
@@ -1250,7 +1248,7 @@ RGY_ERR NVEncFilterDegrain::feedFrameOnly(const RGYFrameInfo *pInputFrame, cudaS
     if (!prm) {
         return RGY_ERR_INVALID_PARAM;
     }
-    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, m_cacheFrames[0]->frame.mem_type);
+    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, RGY_MEM_TYPE_GPU);
     if (memcpyKind != cudaMemcpyDeviceToDevice) {
         return RGY_ERR_UNSUPPORTED;
     }
@@ -1669,7 +1667,7 @@ RGY_ERR NVEncFilterDegrain::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr
         return sts;
     }
 
-    sts = allocCacheFrames(prm->frameIn, prm->inputCacheSize);
+    sts = allocCacheFrames(prm->frameIn, prm->inputCacheSize, prm->zeroCopyCache);
     if (sts != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to allocate degrain cache: %s.\n"), get_err_mes(sts));
         return sts;
@@ -1759,7 +1757,7 @@ RGY_ERR NVEncFilterDegrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
             m_bInterlacedWarn = true;
         }
 
-        const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, m_cacheFrames[0]->frame.mem_type);
+        const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, RGY_MEM_TYPE_GPU);
         if (memcpyKind != cudaMemcpyDeviceToDevice) {
             AddMessage(RGY_LOG_ERROR, _T("only supported on device memory.\n"));
             return RGY_ERR_UNSUPPORTED;
@@ -1845,6 +1843,11 @@ void NVEncFilterDegrain::resetTemporalState() {
     for (auto &owner : m_cacheFrameOwners) {
         owner.reset();
     }
+    for (auto& frame : m_cacheFrames) {
+        if (frame) {
+            frame->frame.dataList.clear();
+        }
+    }
     // input/output counters
     m_inputCount = 0;
     m_drainCount = 0;
@@ -1869,6 +1872,7 @@ void NVEncFilterDegrain::close() {
         sad.clear();
         sad.shrink_to_fit();
     }
+    m_sceneChangeReadbackPool.clear();
     m_sceneChangeCounts.reset();
     m_sceneChangeDisableMask.reset();
     m_sceneChangeReadbackSADIndex = 0;
@@ -3681,6 +3685,21 @@ RGY_ERR NVEncFilterDegrain::submitSceneChangeReadback(const std::shared_ptr<NVEn
     }
 
     const auto countBytes = sizeof(uint32_t) * RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS;
+    // pendingが保持している読み戻し先は再利用せず、完了したバッファだけを使い回す。
+    const auto hostIt = std::find_if(m_sceneChangeReadbackPool.begin(), m_sceneChangeReadbackPool.end(),
+        [](const std::shared_ptr<uint32_t>& buf) { return buf.use_count() == 1; });
+    if (hostIt != m_sceneChangeReadbackPool.end()) {
+        pending->readbackHost = *hostIt;
+    } else {
+        uint32_t *host = nullptr;
+        const auto allocErr = err_to_rgy(cudaMallocHost(reinterpret_cast<void **>(&host), countBytes + sizeof(uint32_t)));
+        if (allocErr != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("degrainのシーンチェンジ読み戻し用ホストメモリを確保できません: %s.\n"), get_err_mes(allocErr));
+            return allocErr;
+        }
+        pending->readbackHost = std::shared_ptr<uint32_t>(host, cudahost_deleter());
+        m_sceneChangeReadbackPool.push_back(pending->readbackHost);
+    }
     if (!m_sceneChangeCounts || m_sceneChangeCounts->nSize != countBytes) {
         m_sceneChangeCounts = std::make_unique<CUMemBuf>(countBytes);
         auto err = m_sceneChangeCounts->alloc();
@@ -3710,21 +3729,23 @@ RGY_ERR NVEncFilterDegrain::submitSceneChangeReadback(const std::shared_ptr<NVEn
         AddMessage(RGY_LOG_ERROR, _T("failed to build degrain scene change mask: %s.\n"), get_err_mes(err));
         return err;
     }
-    err = err_to_rgy(cudaMemcpyAsync(pending->sceneChangeBlockCounts.data(), m_sceneChangeCounts->ptr,
+    err = err_to_rgy(cudaMemcpyAsync(pending->readbackHost.get(), m_sceneChangeCounts->ptr,
         sizeof(uint32_t) * pending->sceneChangeBlockCounts.size(), cudaMemcpyDeviceToHost, stream));
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy degrain scene change counts: %s.\n"), get_err_mes(err));
         return err;
     }
-    err = err_to_rgy(cudaMemcpyAsync(&pending->disableMask, m_sceneChangeDisableMask->ptr,
+    err = err_to_rgy(cudaMemcpyAsync(pending->readbackHost.get() + RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS, m_sceneChangeDisableMask->ptr,
         sizeof(pending->disableMask), cudaMemcpyDeviceToHost, stream));
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to copy degrain scene change mask: %s.\n"), get_err_mes(err));
+        cudaStreamSynchronize(stream);
         return err;
     }
     err = degrainRecordEvent(stream, &pending->mapEvent);
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed to record degrain scene change readback event: %s.\n"), get_err_mes(err));
+        cudaStreamSynchronize(stream);
         return err;
     }
     pending->mapSubmitted = true;
@@ -3764,6 +3785,10 @@ RGY_ERR NVEncFilterDegrain::resolveSceneChangeReadback(PendingSceneChange &pendi
             return err;
         }
     }
+    // event完了後にだけpinnedメモリを読み、既存の判定用データへ反映する。
+    std::copy_n(pending.readbackHost.get(), pending.sceneChangeBlockCounts.size(), pending.sceneChangeBlockCounts.begin());
+    pending.disableMask = pending.readbackHost.get()[RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS];
+    pending.readbackHost.reset();
     std::array<size_t, RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS> sceneChangeBlockCounts = {};
     for (int refDirection = 0; refDirection < RGY_DEGRAIN_MAX_TEMPORAL_DIRECTIONS; refDirection++) {
         sceneChangeBlockCounts[refDirection] = pending.sceneChangeBlockCounts[refDirection];
@@ -4014,8 +4039,15 @@ RGY_ERR NVEncFilterDegrain::allocAnalysisBuffers(const std::shared_ptr<NVEncFilt
         m_analysis.analysisLumaPitch = m_analysis.analysisLumaWidth * pixelBytes;
         m_analysis.analysisLumaBytes = (size_t)m_analysis.analysisLumaPitch * (size_t)m_analysis.analysisLumaHeight;
         const auto analysisCsp = degrainAnalysisLumaCsp(prm->frameOut);
+        // 平滑化済み輝度の最新画像は解析中心+delta。参照する最古の画像は中心-delta。
+        m_analysisLumaCacheFrames = prm->compactAnalysisLuma ? 2 * prm->degrain.delta + 1 : RGY_DEGRAIN_ANALYSIS_LUMA_CACHE_SIZE;
         for (int i = 0; i < (int)m_analysis.analysisLuma.size(); i++) {
             auto &luma = m_analysis.analysisLuma[i];
+            if (i >= m_analysisLumaCacheFrames) {
+                luma.reset();
+                m_analysis.analysisLumaFrame[i] = {};
+                continue;
+            }
             if (!luma || luma->nSize != m_analysis.analysisLumaBytes) {
                 luma = std::make_unique<CUMemBuf>(m_analysis.analysisLumaBytes, "degrain analysis luma");
                 err = luma->alloc();

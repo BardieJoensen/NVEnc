@@ -51,6 +51,45 @@ T absdiff(T a, T b) {
     return (a >= b) ? a_b : b_a;
 }
 
+cudaError_t afsTextureCache::get(cudaTextureObject_t& tex, const cudaChannelFormatDesc& desc, cudaTextureFilterMode filterMode, cudaTextureReadMode readMode,
+    uint8_t *ptr, int pitch, int width, int height) {
+    const Key key = std::make_tuple(ptr, pitch, width, height, desc.x, desc.y, desc.z, desc.w, (int)desc.f, (int)filterMode, (int)readMode);
+    auto it = m_tex.find(key);
+    if (it != m_tex.end()) {
+        tex = it->second;
+        return cudaSuccess;
+    }
+    cudaResourceDesc resDesc;
+    memset(&resDesc, 0, sizeof(resDesc));
+    resDesc.resType = cudaResourceTypePitch2D;
+    resDesc.res.pitch2D.devPtr = ptr;
+    resDesc.res.pitch2D.pitchInBytes = pitch;
+    resDesc.res.pitch2D.width = width;
+    resDesc.res.pitch2D.height = height;
+    resDesc.res.pitch2D.desc = desc;
+
+    cudaTextureDesc texDesc;
+    memset(&texDesc, 0, sizeof(texDesc));
+    texDesc.addressMode[0]   = cudaAddressModeClamp;
+    texDesc.addressMode[1]   = cudaAddressModeClamp;
+    texDesc.filterMode       = filterMode;
+    texDesc.readMode         = readMode;
+    texDesc.normalizedCoords = 0;
+
+    auto err = cudaCreateTextureObject(&tex, &resDesc, &texDesc, nullptr);
+    if (err == cudaSuccess) {
+        m_tex[key] = tex;
+    }
+    return err;
+}
+
+void afsTextureCache::clear() {
+    for (auto& t : m_tex) {
+        cudaDestroyTextureObject(t.second);
+    }
+    m_tex.clear();
+}
+
 afsSourceCache::afsSourceCache() :
     m_sourceArray(),
     m_nFramesInput(0) {
@@ -134,6 +173,7 @@ RGY_ERR afsScanCache::alloc(const RGYFrameInfo& frameInfo) {
 void afsScanCache::clear() {
     for (int i = 0; i < _countof(m_scanArray); i++) {
         m_scanArray[i].map.clear();
+        m_scanArray[i].buf_count_motion.clear();
         m_scanArray[i].cuevent.reset();
         clearcache(i);
     }
@@ -419,13 +459,18 @@ NVEncFilterAfs::NVEncFilterAfs() :
     m_nPts(0),
     m_inputOriginPts(0),
     m_inputOriginValid(false),
+    m_pendingCountMotion(AFS_NO_PENDING_COUNT_MOTION),
     m_source(),
     m_scan(),
     m_stripe(),
     m_status(),
     m_streamsts(),
-    m_count_motion(),
+    m_uv444(),
+    m_texCache(),
     m_fpTimecode() {
+    for (auto& uv : m_uv444) {
+        uv.frame = -1;
+    }
     m_name = _T("afs");
 }
 
@@ -560,6 +605,19 @@ RGY_ERR NVEncFilterAfs::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGY
     AddMessage(RGY_LOG_DEBUG, _T("allocated stripe buffer: %dx%d, pitch %d, %s.\n"),
         m_stripe.get(0)->map.frame.width, m_stripe.get(0)->map.frame.height, m_stripe.get(0)->map.frame.pitch[0], RGY_CSP_NAMES[m_stripe.get(0)->map.frame.csp]);
 
+    if (RGY_CSP_CHROMA_FORMAT[pAfsParam->frameOut.csp] == RGY_CHROMAFMT_YUV420) {
+        const RGY_CSP csp_uv444 = (RGY_CSP_BIT_DEPTH[pAfsParam->frameOut.csp] > 8) ? RGY_CSP_Y16 : RGY_CSP_Y8;
+        for (auto& uv : m_uv444) {
+            uv.frame = -1;
+            if (RGY_ERR_NONE != (err = uv.buf.alloc(pAfsParam->frameOut.width, pAfsParam->frameOut.height * 2, csp_uv444))) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory: %s.\n"), get_err_mes(err));
+                return RGY_ERR_MEMORY_ALLOC;
+            }
+        }
+        AddMessage(RGY_LOG_DEBUG, _T("allocated uv444 buffer: %dx%d, pitch %d, %s.\n"),
+            m_uv444[0].buf.frame.width, m_uv444[0].buf.frame.height, m_uv444[0].buf.frame.pitch[0], RGY_CSP_NAMES[m_uv444[0].buf.frame.csp]);
+    }
+
     m_streamAnalyze = std::unique_ptr<cudaStream_t, cudastream_deleter>(new cudaStream_t(), cudastream_deleter());
     if (RGY_ERR_NONE != (err = err_to_rgy(cudaStreamCreateWithFlags(m_streamAnalyze.get(), cudaStreamNonBlocking)))) {
         AddMessage(RGY_LOG_ERROR, _T("failed to cudaStreamCreateWithFlags: %s.\n"), get_err_mes(err));
@@ -597,6 +655,7 @@ RGY_ERR NVEncFilterAfs::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGY
     m_nPts = 0;
     m_inputOriginPts = 0;
     m_inputOriginValid = false;
+    m_pendingCountMotion = AFS_NO_PENDING_COUNT_MOTION;
     const auto quarterTimebase = (pAfsParam->inFps.n() > 0 && pAfsParam->inFps.d() > 0)
         ? pAfsParam->inFps.inv() * rgy_rational<int>(1, 4) : pAfsParam->inTimebase;
     m_streamsts.set_timebase(quarterTimebase, pAfsParam->inTimebase);
@@ -642,6 +701,23 @@ bool NVEncFilterAfs::scan_frame_result_cached(int frame, const VppAfs *pAfsPrm) 
         (mode == 1 && sp->mode == 1 && sp->thre_deint == pAfsPrm->thre_deint && sp->thre_Ymotion == pAfsPrm->thre_Ymotion && sp->thre_Cmotion == pAfsPrm->thre_Cmotion));
 }
 
+RGY_ERR NVEncFilterAfs::get_uv444(int iframe, cudaStream_t stream, const CUFrameBuf **ppUV444) {
+    //m_source.get()と同じくclampした番号をキーにする
+    const int idx = clamp(iframe, 0, m_source.inframe() - 1);
+    auto uv = &m_uv444[idx & (AFS_UV444_CACHE_NUM - 1)];
+    if (uv->frame != idx) {
+        //scan_frameと同じstreamで処理するので、前のanalyzeの読み込みとの順序は保証される
+        auto err = upsample_uv420(&uv->buf, m_source.get(idx), stream);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed upsample_uv420: %s.\n"), get_err_mes(err));
+            return err;
+        }
+        uv->frame = idx;
+    }
+    *ppUV444 = &uv->buf;
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR NVEncFilterAfs::scan_frame(int iframe, int force, const NVEncFilterParamAfs *pAfsPrm, cudaStream_t stream) {
     if (!force && scan_frame_result_cached(iframe, &pAfsPrm->afs)) {
         return RGY_ERR_NONE;
@@ -658,7 +734,15 @@ RGY_ERR NVEncFilterAfs::scan_frame(int iframe, int force, const NVEncFilterParam
     sp->thre_shift = pAfsPrm->afs.thre_shift, sp->thre_deint = pAfsPrm->afs.thre_deint;
     sp->thre_Ymotion = pAfsPrm->afs.thre_Ymotion, sp->thre_Cmotion = pAfsPrm->afs.thre_Cmotion;
     sp->clip.top = sp->clip.bottom = sp->clip.left = sp->clip.right = -1;
-    auto err = analyze_stripe(p0, p1, sp, &m_count_motion, pAfsPrm, stream);
+    const CUFrameBuf *p1uv444 = nullptr;
+    const CUFrameBuf *p0uv444 = nullptr;
+    if (RGY_CSP_CHROMA_FORMAT[pAfsPrm->frameIn.csp] == RGY_CHROMAFMT_YUV420) {
+        auto err = get_uv444(iframe - 1, stream, &p1uv444);
+        if (err != RGY_ERR_NONE) return err;
+        err = get_uv444(iframe, stream, &p0uv444);
+        if (err != RGY_ERR_NONE) return err;
+    }
+    auto err = analyze_stripe(p0, p1, p0uv444, p1uv444, sp, &sp->buf_count_motion, pAfsPrm, stream);
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed analyze_stripe: %s.\n"), get_err_mes(err));
         return err;
@@ -666,18 +750,34 @@ RGY_ERR NVEncFilterAfs::scan_frame(int iframe, int force, const NVEncFilterParam
     if (stream != cudaStreamDefault) {
         cudaEventRecord(*m_eventScanFrame.get(), stream);
         cudaStreamWaitEvent(*m_streamCopy.get(), *m_eventScanFrame.get(), 0);
-        err = m_count_motion.copyDtoHAsync(*m_streamCopy.get());
+        err = sp->buf_count_motion.copyDtoHAsync(*m_streamCopy.get());
         if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed m_count_motion.copyDtoHAsync: %s.\n"), get_err_mes(err));
+            AddMessage(RGY_LOG_ERROR, _T("failed buf_count_motion.copyDtoHAsync: %s.\n"), get_err_mes(err));
             return err;
         }
         cudaEventRecord(*sp->cuevent.get(), *m_streamCopy.get());
         sp = m_scan.get(iframe-1);
+        //このフレームのmotion countは、次のscan_frameかflush_count_motionで反映する
+        m_pendingCountMotion = iframe;
     }
 
     err = count_motion(sp, &pAfsPrm->afs.clip);
     if (err != RGY_ERR_NONE) {
         AddMessage(RGY_LOG_ERROR, _T("failed analyze_stripe: %s.\n"), get_err_mes(err));
+        return err;
+    }
+    return err;
+}
+
+RGY_ERR NVEncFilterAfs::flush_count_motion(const NVEncFilterParamAfs *pAfsPrm) {
+    if (m_pendingCountMotion == AFS_NO_PENDING_COUNT_MOTION) {
+        return RGY_ERR_NONE;
+    }
+    auto sp = m_scan.get(m_pendingCountMotion);
+    m_pendingCountMotion = AFS_NO_PENDING_COUNT_MOTION;
+    auto err = count_motion(sp, &pAfsPrm->afs.clip);
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed count_motion: %s.\n"), get_err_mes(err));
         return err;
     }
     return err;
@@ -690,17 +790,17 @@ RGY_ERR NVEncFilterAfs::count_motion(AFS_SCAN_DATA *sp, const AFS_SCAN_CLIP *cli
     if (STREAM_OPT) {
         cudaEventSynchronize(*sp->cuevent.get());
     } else {
-        err = m_count_motion.copyDtoH();
+        err = sp->buf_count_motion.copyDtoH();
         if (err != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("failed m_count_motion.copyDtoH: %s.\n"), get_err_mes(err));
+            AddMessage(RGY_LOG_ERROR, _T("failed buf_count_motion.copyDtoH: %s.\n"), get_err_mes(err));
             return err;
         }
     }
 
-    const int nSize = (int)(m_count_motion.nSize / sizeof(uint32_t));
+    const int nSize = (int)(sp->buf_count_motion.nSize / sizeof(uint32_t));
     int count0 = 0;
     int count1 = 0;
-    uint32_t *ptrCount = (uint32_t *)m_count_motion.ptrHost;
+    uint32_t *ptrCount = (uint32_t *)sp->buf_count_motion.ptrHost;
     for (int i = 0; i < nSize; i++) {
         uint32_t count = ptrCount[i];
         count0 += count & 0xffff;
@@ -973,6 +1073,43 @@ RGY_ERR NVEncFilterAfs::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
         }
     }
 
+    static const int preread_len = 3;
+    if (pInputFrame->ptr[0] == nullptr) {
+        //終端の判定では、入力の範囲外のフレームのscanも参照する (analyze_frame(F)はF+5まで参照する)。
+        //開始時のscan_frame(-1)と同じく、範囲外のフレームは、ソースキャッシュのclampにより最後のフレーム同士を比較したもの
+        //(動きなし)としてscanしておく。
+        //(以前は範囲外のフレームをscanしていなかったため、scanのキャッシュに残った16フレーム前の結果を参照していた)
+        //参照されるのは m_nFrame-1 ～ scan_end で、scanのキャッシュ(AFS_SCAN_CACHE_NUM)に収まる
+        const int scan_end = std::max(iframe, m_nFrame + preread_len + 5);
+        for (int i = iframe; i <= scan_end; i++) {
+            if (RGY_ERR_NONE != (sts = scan_frame(i, false, pAfsParam.get(), (STREAM_OPT) ? *m_streamAnalyze.get() : stream))) {
+                AddMessage(RGY_LOG_ERROR, _T("failed on scan_frame(iframe=%d): %s.\n"), i, get_err_mes(sts));
+                return sts;
+            }
+        }
+        //STREAM_OPT時は、scan_frame(i)でi-1のmotion countを反映するため、最後にscanしたフレームの分は反映されないまま残る。
+        //(以前はそのまま終端の判定に進んでいたため、最後の入力フレームのmotion countとclipとして、
+        // scanのキャッシュに残った16フレーム前の値を使ってしまっていた)
+        //入力の終了時に、終端の判定より前に反映しておく
+        if (RGY_ERR_NONE != (sts = flush_count_motion(pAfsParam.get()))) {
+            return sts;
+        }
+        //STREAM_OPT時は、get_stripe_infoで新たに作ったstripeのcountも次の呼び出しで反映する。
+        //通常は出力を1フレーム遅らせることで、フレームFの判定を確定する(set_status(F))までに、
+        //判定で使うstripe(F+3まで)のcountが反映されるようにしている。
+        //入力の終了後はiframeが進まないため、新たに作ったstripeのcountが反映されないまま判定が確定し、
+        //stripeのキャッシュに残った16フレーム前のcountを使ってしまっていた。
+        //入力の終了後は、判定で使うstripe(m_nFrame+preread_len+3まで)のcountを、判定より前に反映しておく。
+        for (int i = m_nFrame; i <= m_nFrame + preread_len + 3; i++) {
+            for (int j = 0; j < 2; j++) { //1回目で(未作成なら)作成、2回目で保留していたcountを反映する
+                if (RGY_ERR_NONE != (sts = get_stripe_info(i, 0, pAfsParam.get(), stream))) {
+                    AddMessage(RGY_LOG_ERROR, _T("failed on get_stripe_info(iframe=%d): %s.\n"), i, get_err_mes(sts));
+                    return sts;
+                }
+            }
+        }
+    }
+
     // statusの負値はdropを表すため、位相計算には原点を引いた時刻を渡す。
     const int64_t input_origin = m_inputOriginValid ? m_inputOriginPts : 0;
 
@@ -984,7 +1121,6 @@ RGY_ERR NVEncFilterAfs::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo
             return sts;
         }
     }
-    static const int preread_len = 3;
     //十分な数のフレームがたまった、あるいはdrainモードならフレームを出力
     if (iframe >= (5+preread_len+STREAM_OPT) || pInputFrame->ptr[0] == nullptr) {
         int reverse[4] = { 0 }, assume_shift[4] = { 0 }, result_stat[4] = { 0 };
@@ -1106,6 +1242,7 @@ void NVEncFilterAfs::write_timecode(int64_t pts, const rgy_rational<int>& timeba
 }
 
 void NVEncFilterAfs::close() {
+    m_texCache.clear(); //バッファを解放する前に破棄する
     m_streamAnalyze.reset();
     m_streamCopy.reset();
     m_eventSrcAdd.reset();
@@ -1115,12 +1252,16 @@ void NVEncFilterAfs::close() {
     m_nPts = 0;
     m_inputOriginPts = 0;
     m_inputOriginValid = false;
+    m_pendingCountMotion = AFS_NO_PENDING_COUNT_MOTION;
     m_frameBuf.clear();
     m_source.clear();
     m_scan.clear();
     m_stripe.clear();
     m_status.clear();
-    m_count_motion.clear();
+    for (auto& uv : m_uv444) {
+        uv.buf.clear();
+        uv.frame = -1;
+    }
     m_fpTimecode.reset();
     AddMessage(RGY_LOG_DEBUG, _T("closed afs filter.\n"));
 }

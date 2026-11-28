@@ -128,6 +128,32 @@ __global__ void kernel_crop_plane_from_yuv444_f32(TypeOut *__restrict__ dst, con
     }
 }
 
+// 420色差を画素中心に合わせて双線形補間し、画像端では端の値を使う。
+template<typename TypeIn, bool interleaved>
+__device__ __forceinline__ float sample_chroma420(const TypeIn *src, int srcPitch,
+    int srcWidth, int srcHeight, int x, int y, int component) {
+    const float srcX = ((float)x + 0.5f) * 0.5f - 0.5f;
+    const float srcY = ((float)y + 0.5f) * 0.5f - 0.5f;
+    const int x0 = (int)floorf(srcX);
+    const int y0 = (int)floorf(srcY);
+    const float fx = srcX - (float)x0;
+    const float fy = srcY - (float)y0;
+    const int sx0 = max(0, min(x0, srcWidth - 1));
+    const int sx1 = max(0, min(x0 + 1, srcWidth - 1));
+    const int sy0 = max(0, min(y0, srcHeight - 1));
+    const int sy1 = max(0, min(y0 + 1, srcHeight - 1));
+    const auto row0 = (const TypeIn *)((const uint8_t *)src + sy0 * srcPitch);
+    const auto row1 = (const TypeIn *)((const uint8_t *)src + sy1 * srcPitch);
+    const int stride = interleaved ? 2 : 1;
+    const float v00 = (float)row0[sx0 * stride + component];
+    const float v01 = (float)row0[sx1 * stride + component];
+    const float v10 = (float)row1[sx0 * stride + component];
+    const float v11 = (float)row1[sx1 * stride + component];
+    const float top = v00 + (v01 - v00) * fx;
+    const float bottom = v10 + (v11 - v10) * fx;
+    return top + (bottom - top) * fy;
+}
+
 template<typename TypeIn, int inBitDepth, bool interleaved>
 __global__ void kernel_crop_yuv420_to_yuv444_f32(float *__restrict__ dst, const int dstPitch,
     const TypeIn *__restrict__ src, const int srcPitch, const int dstWidth, const int dstHeight,
@@ -135,27 +161,8 @@ __global__ void kernel_crop_yuv420_to_yuv444_f32(float *__restrict__ dst, const 
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x < dstWidth && y < dstHeight) {
-        const float srcX = ((float)(x + cropX) + 0.5f) * 0.5f - 0.5f;
-        const float srcY = ((float)(y + cropY) + 0.5f) * 0.5f - 0.5f;
-        const int x0 = (int)floorf(srcX);
-        const int y0 = (int)floorf(srcY);
-        const float fx = srcX - (float)x0;
-        const float fy = srcY - (float)y0;
-        const int sx0 = max(0, min(x0, srcWidth - 1));
-        const int sx1 = max(0, min(x0 + 1, srcWidth - 1));
-        const int sy0 = max(0, min(y0, srcHeight - 1));
-        const int sy1 = max(0, min(y0 + 1, srcHeight - 1));
-        const auto row0 = (const TypeIn *)((const uint8_t *)src + sy0 * srcPitch);
-        const auto row1 = (const TypeIn *)((const uint8_t *)src + sy1 * srcPitch);
-        const int stride = interleaved ? 2 : 1;
-        const float v00 = (float)row0[sx0 * stride + component];
-        const float v01 = (float)row0[sx1 * stride + component];
-        const float v10 = (float)row1[sx0 * stride + component];
-        const float v11 = (float)row1[sx1 * stride + component];
-        const float top = v00 + (v01 - v00) * fx;
-        const float bottom = v10 + (v11 - v10) * fx;
         auto dstRow = (float *)((uint8_t *)dst + y * dstPitch);
-        dstRow[x] = (top + (bottom - top) * fy) / (float)((1u << inBitDepth) - 1u);
+        dstRow[x] = sample_chroma420<TypeIn, interleaved>(src, srcPitch, srcWidth, srcHeight, x + cropX, y + cropY, component) / (float)((1u << inBitDepth) - 1u);
     }
 }
 
@@ -3722,4 +3729,110 @@ RGY_ERR NVEncFilterCspCrop::run_filter(const RGYFrameInfo *pInputFrame, RGYFrame
 void NVEncFilterCspCrop::close() {
     m_cropChain.clear();
     m_frameBuf.clear();
+}
+
+
+// VFG HDR10: GPU-only BT.2020 non-constant-luminance Y'CbCr <-> R10G10B10A2.
+// P010の上位10bitを入力のレンジに応じて正規化する。
+// RGB10A2 stores full-range PQ-coded RGB' (R in bits 0-9, G 10-19,
+// B 20-29, opaque alpha 30-31). No SDR tonemapping or 8-bit intermediate.
+// Keep this adjacent to the existing CUDA colorspace kernels.
+namespace nvvfx_hdr10 {
+
+__device__ __forceinline__ float saturate01(float v) {
+    return fminf(fmaxf(v, 0.0f), 1.0f);
+}
+
+__device__ __forceinline__ unsigned quant10(float v) {
+    return (unsigned)__float2int_rn(saturate01(v) * 1023.0f);
+}
+
+__device__ __forceinline__ unsigned video10(float v, float center, float scale, int minimum, int maximum) {
+    const int q = __float2int_rn(center + scale * v);
+    return (unsigned)min(max(q, minimum), maximum);
+}
+
+__device__ __forceinline__ void yuvToRgb(float y, float cb, float cr, bool fullrange,
+                                         float& r, float& g, float& b) {
+    const float yp = (y - (fullrange ? 0.0f : 64.0f)) / (fullrange ? 1023.0f : 876.0f);
+    const float u = (cb - 512.0f) / (fullrange ? 1023.0f : 896.0f);
+    const float v = (cr - 512.0f) / (fullrange ? 1023.0f : 896.0f);
+    r = saturate01(yp + 1.4746f * v);
+    g = saturate01(yp - 0.16455312684f * u - 0.57135312684f * v);
+    b = saturate01(yp + 1.8814f * u);
+}
+
+__device__ __forceinline__ uint32_t packRgb(float r, float g, float b) {
+    return quant10(r) | (quant10(g) << 10) | (quant10(b) << 20) | (3u << 30);
+}
+
+__device__ __forceinline__ void rgbToYuv(uint32_t packed, float& y, float& u, float& v) {
+    const float r = (float)(packed & 1023u) * (1.0f / 1023.0f);
+    const float g = (float)((packed >> 10) & 1023u) * (1.0f / 1023.0f);
+    const float b = (float)((packed >> 20) & 1023u) * (1.0f / 1023.0f);
+    y = 0.2627f * r + 0.6780f * g + 0.0593f * b;
+    u = (b - y) * (1.0f / 1.8814f);
+    v = (r - y) * (1.0f / 1.4746f);
+}
+
+__global__ void p010ToRgbKernel(const uint8_t* srcY, const uint8_t* srcUV, int srcPitch,
+                                uint8_t* dstRgb, int dstPitch, int width, int height, bool fullrange) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const auto yRow = reinterpret_cast<const uint16_t*>(srcY + (size_t)y * srcPitch);
+    const unsigned y10 = yRow[x] >> 6;
+    const auto uv = reinterpret_cast<const uint16_t*>(srcUV);
+    const float cb = sample_chroma420<uint16_t, true>(uv, srcPitch, width / 2, height / 2, x, y, 0) * (1.0f / 64.0f);
+    const float cr = sample_chroma420<uint16_t, true>(uv, srcPitch, width / 2, height / 2, x, y, 1) * (1.0f / 64.0f);
+    float r, g, b;
+    yuvToRgb(y10, cb, cr, fullrange, r, g, b);
+    reinterpret_cast<uint32_t*>(dstRgb + (size_t)y * dstPitch)[x] = packRgb(r, g, b);
+}
+
+__global__ void rgbToP010Kernel(const uint8_t* srcRgb, int srcPitch,
+                                uint8_t* dstY, uint8_t* dstUV, int dstPitch,
+                                int width, int height, bool fullrange) {
+    const int bx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int by = blockIdx.y * blockDim.y + threadIdx.y;
+    const int x = bx * 2, y = by * 2;
+    if (x + 1 >= width || y + 1 >= height) return;
+    float avgU = 0.f, avgV = 0.f;
+    for (int dy = 0; dy < 2; ++dy) {
+        auto outY = reinterpret_cast<uint16_t*>(dstY + (size_t)(y + dy) * dstPitch);
+        const auto in = reinterpret_cast<const uint32_t*>(srcRgb + (size_t)(y + dy) * srcPitch);
+        for (int dx = 0; dx < 2; ++dx) {
+            float yp, u, v;
+            rgbToYuv(in[x + dx], yp, u, v);
+            outY[x + dx] = (uint16_t)(video10(yp, fullrange ? 0.f : 64.f, fullrange ? 1023.f : 876.f, fullrange ? 0 : 64, fullrange ? 1023 : 940) << 6);
+            avgU += u;
+            avgV += v;
+        }
+    }
+    auto outUV = reinterpret_cast<uint16_t*>(dstUV + (size_t)by * dstPitch);
+    outUV[bx * 2]     = (uint16_t)(video10(avgU * .25f, 512.f, fullrange ? 1023.f : 896.f, fullrange ? 0 : 64, fullrange ? 1023 : 960) << 6);
+    outUV[bx * 2 + 1] = (uint16_t)(video10(avgV * .25f, 512.f, fullrange ? 1023.f : 896.f, fullrange ? 0 : 64, fullrange ? 1023 : 960) << 6);
+}
+} // namespace nvvfx_hdr10
+
+cudaError_t runNvvfxP010ToRGB10A2(
+    const uint8_t* y, const uint8_t* uv, int srcPitch,
+    uint8_t* rgb, int rgbPitch, int width, int height, bool fullrange, cudaStream_t stream) {
+    const dim3 block(32, 8);
+    const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    nvvfx_hdr10::p010ToRgbKernel<<<grid, block, 0, stream>>>(
+        y, uv, srcPitch, rgb, rgbPitch, width, height, fullrange);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t runNvvfxRGB10A2ToP010(
+    const uint8_t* rgb, int rgbPitch,
+    uint8_t* y, uint8_t* uv, int dstPitch,
+    int width, int height, bool fullrange, cudaStream_t stream) {
+    const dim3 block(32, 8);
+    const dim3 grid(((width / 2) + block.x - 1) / block.x,
+                    ((height / 2) + block.y - 1) / block.y);
+    nvvfx_hdr10::rgbToP010Kernel<<<grid, block, 0, stream>>>(
+        rgb, rgbPitch, y, uv, dstPitch, width, height, fullrange);
+    return cudaPeekAtLastError();
 }

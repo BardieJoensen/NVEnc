@@ -1284,7 +1284,7 @@ __device__ __forceinline__ float degrainTemporalMixPlanRef(
 
 template<typename TypePixel, int refs>
 __device__ __forceinline__ int degrainApplyTemporalMixPlanSamePitch(
-    const uint8_t *cur,
+    const int srcSample,
     const int pitch,
     const uint8_t *refBackward1,
     const uint8_t *refForward1,
@@ -1307,7 +1307,6 @@ __device__ __forceinline__ int degrainApplyTemporalMixPlanSamePitch(
     const int y,
     const int pel,
     const int subpelInterp) {
-    const int srcSample = degrainPixelLoad<TypePixel>(cur, pitch, width, height, x, y);
     const int planOffset = degrainTemporalMixPlanOffset(block, refs);
     float value = (float)srcSample * degrainTemporalMixPlanSrc(temporalMixPlan, planOffset);
     for (int refDirection = 0; refDirection < refs; refDirection++) {
@@ -1898,6 +1897,40 @@ __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
             for (int y = lane / loadsPerRow; y < blockSize; y += subgroupSize / loadsPerRow) {
                 const uint8_t *ref = fastReferencePlane + (referenceY + y) * pitch + referenceX + x;
                 const uint32_t *src = reinterpret_cast<const uint32_t *>(sourceBlockPixels + y * blockSize + x);
+                const uint4 src4 = *reinterpret_cast<const uint4 *>(sourceBlockPixels + y * blockSize + x);
+                // 16byte整列の2区間が同じ行内に収まる場合だけ、参照ロードをまとめる。
+                // 4byte単位の位置合わせは分岐で行い、可変添字の配列によるlocalメモリ化を避ける。
+                if (pitch >= width && (pitch & 15) == 0
+                    && ((referenceX + x) & ~15) <= pitch - 32
+                    && (reinterpret_cast<uintptr_t>(fastReferencePlane) & 15) == 0) {
+                    const uintptr_t refAddress = reinterpret_cast<uintptr_t>(ref);
+                    const int byteOffset = (int)(refAddress & 15);
+                    const uint4 *alignedRef = reinterpret_cast<const uint4 *>(refAddress & ~uintptr_t(15));
+                    const uint4 first = alignedRef[0];
+                    uint4 packed = first;
+                    if (byteOffset != 0) {
+                        const uint4 second = alignedRef[1];
+                        uint32_t tail;
+                        switch (byteOffset >> 2) {
+                        case 0: tail = second.x; break;
+                        case 1: packed = make_uint4(first.y, first.z, first.w, second.x); tail = second.y; break;
+                        case 2: packed = make_uint4(first.z, first.w, second.x, second.y); tail = second.z; break;
+                        default: packed = make_uint4(first.w, second.x, second.y, second.z); tail = second.w; break;
+                        }
+                        if ((byteOffset & 3) != 0) {
+                            const uint32_t selector = 0x3210u + (byteOffset & 3) * 0x1111u;
+                            packed = make_uint4(__byte_perm(packed.x, packed.y, selector),
+                                __byte_perm(packed.y, packed.z, selector),
+                                __byte_perm(packed.z, packed.w, selector),
+                                __byte_perm(packed.w, tail, selector));
+                        }
+                    }
+                    sad += __vsadu4(src4.x, packed.x);
+                    sad += __vsadu4(src4.y, packed.y);
+                    sad += __vsadu4(src4.z, packed.z);
+                    sad += __vsadu4(src4.w, packed.w);
+                    continue;
+                }
                 // 末尾wordの追加最大3byteも可視領域内に限定し、最終行でもpitch外を読まない。
                 if (pitch >= width && (pitch & 3) == 0
                     && referenceX + blockSize <= width - 3
@@ -1918,10 +1951,10 @@ __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
                         p2 = __byte_perm(w2, w3, selector);
                         p3 = __byte_perm(w3, w4, selector);
                     }
-                    sad += __vsadu4(src[0], p0);
-                    sad += __vsadu4(src[1], p1);
-                    sad += __vsadu4(src[2], p2);
-                    sad += __vsadu4(src[3], p3);
+                    sad += __vsadu4(src4.x, p0);
+                    sad += __vsadu4(src4.y, p1);
+                    sad += __vsadu4(src4.z, p2);
+                    sad += __vsadu4(src4.w, p3);
                     continue;
                 }
                 // 参照MVは非整列になり得るので、16画素を4画素ずつ安全に読み出す。
@@ -1944,18 +1977,6 @@ __device__ __forceinline__ uint32_t degrainMotionSearchSgblockSad(
     return degrainMotionSearchWarpReduceAdd(sad);
 }
 
-// candidate_cost_prefersで添字順に最小を選ぶ (select_lowest_candidate_costと同じ結果)。
-__device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSearchSgblockSelectLowest(
-    const RGYDegrainMotionSearchCandidateCost *candidateCosts) {
-    RGYDegrainMotionSearchCandidateCost best = candidateCosts[0];
-    for (int i = 1; i < DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS; i++) {
-        if (degrainMotionSearchCandidateCostPrefers(candidateCosts[i], best)) {
-            best = candidateCosts[i];
-        }
-    }
-    return best;
-}
-
 // wide6 (offsetCount=6) / square8 (offsetCount=8) のrefineを1回行う。
 // refine_prepare_offset_candidate + refine_evaluate_candidates と同じ判定・コスト式。
 template<typename TypePixel, int blockSize, int pel, int subpelInterp, int offsetCount>
@@ -1975,34 +1996,33 @@ __device__ __forceinline__ RGYDegrainMotionSearchCandidateCost degrainMotionSear
     const int lane,
     const int subgroupSize,
     const int newCandidateCostScale) {
-    RGYDegrainMotionSearchCandidateCost candidateCosts[DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS];
+    const auto skipped = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    auto lowest = skipped;
     const int baseX = best.pos_x;
     const int baseY = best.pos_y;
     for (int i = 0; i < DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS; i++) {
-        candidateCosts[i] = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
-        if (i >= offsetCount) {
-            continue;
+        auto cost = skipped;
+        if (i < offsetCount) {
+            const int2 offset = (offsetCount == 6) ? degrainMotionSearchRefineWide6Offset(i) : degrainMotionSearchRefineSquareOffset(i);
+            const int motionOffsetX = baseX + offset.x;
+            const int motionOffsetY = baseY + offset.y;
+            const auto candidate = degrainMotionSearchMakeCandidate(motionOffsetX, motionOffsetY, 0u, 0u);
+            const uint32_t motionCost = degrainMotionSearchCalcMotionCost(candidate, baseX, baseY, context);
+            // 探索窓と足切りにはこのrefineの開始時点の最良候補を使う。
+            if (degrainMotionSearchMotionInsideSearchWindow(motionOffsetX, motionOffsetY, context) && motionCost < best.score_primary) {
+                // 候補をまとめて評価する形 (候補ごとの参照ポインタを配列に持つ) も試したが、レジスタが溢れて遅くなったため、1候補ずつ評価する。
+                const uint32_t sad = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
+                    sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
+                    blockGridX, blockGridY, step, motionOffsetX, motionOffsetY, lane, subgroupSize);
+                cost = degrainMotionSearchMakeCandidateCost(motionOffsetX, motionOffsetY, sad,
+                    motionCost + sad + degrainMotionSearchScaledSadPenalty(sad, newCandidateCostScale * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE));
+            }
         }
-        const int2 offset = (offsetCount == 6) ? degrainMotionSearchRefineWide6Offset(i) : degrainMotionSearchRefineSquareOffset(i);
-        const int motionOffsetX = baseX + offset.x;
-        const int motionOffsetY = baseY + offset.y;
-        const RGYDegrainMotionSearchCandidate candidate = degrainMotionSearchMakeCandidate(motionOffsetX, motionOffsetY, 0u, 0u);
-        const uint32_t motionCost = degrainMotionSearchCalcMotionCost(candidate, baseX, baseY, context);
-        // refine_prepare_offset_candidateと同じ条件で、評価する候補を決める。
-        if (!degrainMotionSearchMotionInsideSearchWindow(motionOffsetX, motionOffsetY, context) || motionCost >= best.score_primary) {
-            continue;
+        // 無効な候補も元の添字順で比較する。同点なら先の候補を維持する。
+        if (i == 0 || degrainMotionSearchCandidateCostPrefers(cost, lowest)) {
+            lowest = cost;
         }
-        // 候補をまとめて評価する形 (候補ごとの参照ポインタを配列に持つ) も試したが、レジスタが溢れて遅くなったため、1候補ずつ評価する。
-        const uint32_t sad = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
-            sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, width, height,
-            blockGridX, blockGridY, step, motionOffsetX, motionOffsetY, lane, subgroupSize);
-        candidateCosts[i].pos_x = (short)motionOffsetX;
-        candidateCosts[i].pos_y = (short)motionOffsetY;
-        candidateCosts[i].sad_metric = sad;
-        candidateCosts[i].score_primary = motionCost + sad
-            + degrainMotionSearchScaledSadPenalty(sad, newCandidateCostScale * DEGRAIN_MOTION_SEARCH_COST_INPUT_SCALE);
     }
-    const RGYDegrainMotionSearchCandidateCost lowest = degrainMotionSearchSgblockSelectLowest(candidateCosts);
     return degrainMotionSearchCandidateCostPrefers(lowest, best) ? lowest : best;
 }
 
@@ -2113,32 +2133,38 @@ static __global__ void kernel_degrain_mv_search_sgblock_cuda(
     }
     __syncwarp();
 
-    // 初期候補 (zero / frame average / seed)。重複する候補は先に評価した同一位置のSADを使う。
-    RGYDegrainMotionSearchCandidate candidate[DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES];
-    RGYDegrainMotionSearchCandidateCost candidateCosts[DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS];
-    for (int i = 0; i < DEGRAIN_MOTION_SEARCH_MAX_CANDIDATE_GROUPS; i++) {
-        candidateCosts[i] = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
-    }
+    // 初期候補の位置とSADを保持し、重複時は最初に評価した候補のSADを再利用する。
+    static_assert(DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES == 3);
+    RGYDegrainMotionSearchCandidateCost first = {};
+    RGYDegrainMotionSearchCandidateCost second = {};
+    RGYDegrainMotionSearchCandidateCost best = {};
+    #pragma unroll
     for (int c = 0; c < DEGRAIN_MOTION_SEARCH_SEARCH_CANDIDATES; c++) {
-        candidate[c] = degrainMotionSearchLoadBaseCandidate(vectors, context, c, planeBase, blockCount, block);
-        int canonical = c;
-        for (int i = 0; i < c; i++) {
-            if (candidate[i].pos_x == candidate[c].pos_x && candidate[i].pos_y == candidate[c].pos_y) {
-                canonical = i;
-                break;
-            }
-        }
-        const uint32_t sad = (canonical == c)
-            ? degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
+        const auto candidate = degrainMotionSearchLoadBaseCandidate(vectors, context, c, planeBase, blockCount, block);
+        uint32_t sad;
+        if (c > 0 && candidate.pos_x == first.pos_x && candidate.pos_y == first.pos_y) {
+            sad = first.sad_metric;
+        } else if (c > 1 && candidate.pos_x == second.pos_x && candidate.pos_y == second.pos_y) {
+            sad = second.sad_metric;
+        } else {
+            sad = degrainMotionSearchSgblockSad<TypePixel, blockSize, pel, subpelInterp>(
                 sourceBlockPixels, referencePlane, subpelPlanes, subpelPlaneStride, pitch, kernelWidth, kernelHeight,
-                blockGridX, blockGridY, kernelStep, candidate[c].pos_x, candidate[c].pos_y, lane, subgroupSize)
-            : candidateCosts[canonical].sad_metric;
-        candidateCosts[c].pos_x = candidate[c].pos_x;
-        candidateCosts[c].pos_y = candidate[c].pos_y;
-        candidateCosts[c].sad_metric = sad;
-        candidateCosts[c].score_primary = sad + degrainMotionSearchScaledSadPenalty(sad, degrainMotionSearchInitialCostScale(c, level, zeroCandidateCostScale, frameAverageCandidateCostScale, newCandidateCostScale));
+                blockGridX, blockGridY, kernelStep, candidate.pos_x, candidate.pos_y, lane, subgroupSize);
+        }
+        const auto cost = degrainMotionSearchMakeCandidateCost(candidate.pos_x, candidate.pos_y, sad,
+            sad + degrainMotionSearchScaledSadPenalty(sad, degrainMotionSearchInitialCostScale(c, level,
+                zeroCandidateCostScale, frameAverageCandidateCostScale, newCandidateCostScale)));
+        if (c == 0) first = cost;
+        if (c == 1) second = cost;
+        if (c == 0 || degrainMotionSearchCandidateCostPrefers(cost, best)) {
+            best = cost;
+        }
     }
-    RGYDegrainMotionSearchCandidateCost best = degrainMotionSearchSgblockSelectLowest(candidateCosts);
+    // 未使用の添字はすべて同じ無効候補なので、先頭の1件で同じ比較結果になる。
+    const auto skipped = degrainMotionSearchMakeCandidateCost(0, 0, 0u, DEGRAIN_MOTION_SEARCH_LARGE_COST);
+    if (degrainMotionSearchCandidateCostPrefers(skipped, best)) {
+        best = skipped;
+    }
 
     if (searchParam >= 2) {
         best = degrainMotionSearchSgblockRefine<TypePixel, blockSize, pel, subpelInterp, 6>(
@@ -3702,7 +3728,7 @@ __device__ __forceinline__ void degrainDegrainOverlapPlanePreweightedRampGeneric
             }
             const int block = blockRow - bxIndex;
             const int sample = degrainApplyTemporalMixPlanSamePitch<TypePixel, refs>(
-                cur, cur_pitch,
+                fallback, cur_pitch,
                 refBackward1, refForward1,
                 refBackward2, refForward2,
                 refBackward3, refForward3,
@@ -4029,7 +4055,7 @@ __device__ __forceinline__ void degrainDegrainOverlapPlaneRampGeneric(
             // 参照の合成順と整数丸めは旧経路のまま、ブロック単位の重みだけ前計算する。
             const int sample = useMixPlan
                 ? degrainApplyTemporalMixPlanSamePitch<TypePixel, refs>(
-                    cur, cur_pitch,
+                    fallback, cur_pitch,
                     refBackward1, refForward1,
                     refBackward2, refForward2,
                     refBackward3, refForward3,
@@ -4058,6 +4084,100 @@ __device__ __forceinline__ void degrainDegrainOverlapPlaneRampGeneric(
 
     const int result = degrainFinalizeWeightedSampleFp32(sampleSum, weightSum, fallback);
     dst[y * dstPitch + x] = degrainClampPixel<TypePixel>(result);
+}
+
+// 行内に収まる4画素は、ポインタが整列している場合にまとめて読み書きする。
+__device__ __forceinline__ uint32_t degrainLoadFourU8(const uint8_t *src) {
+    if ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+        return *reinterpret_cast<const uint32_t *>(src);
+    }
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8)
+        | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+__device__ __forceinline__ void degrainDegrainOverlapPlaneRampFixedU8x4(
+    uint8_t *dst, const int dstPitch,
+    const uint8_t *cur, const int pitch,
+    const uint8_t *refBackward, const uint8_t *refForward,
+    const int width, const int height, const int x, const int y,
+    const RGYDegrainMV *mv, const int blocksX, const int blocksY,
+    const float *windowRamp, const float *mixPlan) {
+    constexpr int step = 16;
+    constexpr int blockSize = 32;
+    constexpr int refs = 2;
+    const int primaryX = min(x / step, blocksX - 1);
+    const int primaryY = min(y / step, blocksY - 1);
+    const int localX = x - primaryX * step;
+    const int localY = y - primaryY * step;
+    const bool usePrevX = primaryX > 0 && localX < step;
+    const bool usePrevY = primaryY > 0 && localY < step;
+    const float wyPrev = usePrevY ? windowRamp[step + localY] : 0.0f;
+    const uint32_t src = degrainLoadFourU8(cur + y * pitch + x);
+
+    int srcSample[4];
+    float wxPrev[4];
+    float sampleSum[4] = {};
+    float weightSum[4] = {};
+    #pragma unroll
+    for (int px = 0; px < 4; ++px) {
+        srcSample[px] = (int)((src >> (px * 8)) & 0xffu);
+        wxPrev[px] = usePrevX ? windowRamp[localX + px] : 0.0f;
+    }
+
+    // xは4の倍数、stepとblockSizeは4の倍数なので、候補ブロックは4画素で共通。
+    for (int by = 0; by < (usePrevY ? 2 : 1); ++by) {
+        if (localY + by * step >= blockSize) continue;
+        const float wy = by == 0 ? 1.0f - wyPrev : wyPrev;
+        const int blockRow = (primaryY - by) * blocksX;
+        for (int bx = 0; bx < (usePrevX ? 2 : 1); ++bx) {
+            if (localX + bx * step + 3 >= blockSize) continue;
+            const int block = blockRow + primaryX - bx;
+            const int planOffset = degrainTemporalMixPlanOffset(block, refs);
+            const float srcWeight = degrainTemporalMixPlanSrc(mixPlan, planOffset);
+            float value[4];
+            #pragma unroll
+            for (int px = 0; px < 4; ++px) {
+                value[px] = (float)srcSample[px] * srcWeight;
+            }
+            #pragma unroll
+            for (int refDirection = 0; refDirection < refs; ++refDirection) {
+                const float refWeight = degrainTemporalMixPlanRef(mixPlan, planOffset, refDirection);
+                if (refWeight <= 0.0f) continue;
+                const auto *ref = refDirection == 0 ? refBackward : refForward;
+                const auto motion = mv[degrainRefIndex(block, refDirection, refs)];
+                const int refX = x + motion.dx;
+                const int refY = degrainMirrorCoord(y + motion.dy, height);
+                const auto *refRow = ref + refY * pitch;
+                const bool rowInBounds = refX >= 0 && refX <= width - 4;
+                #pragma unroll
+                for (int px = 0; px < 4; ++px) {
+                    const int sampleX = rowInBounds ? refX + px : degrainMirrorCoord(refX + px, width);
+                    value[px] = __fmaf_rn((float)refRow[sampleX], refWeight, value[px]);
+                }
+            }
+            #pragma unroll
+            for (int px = 0; px < 4; ++px) {
+                const int sample = degrainClampPixel<uint8_t>(degrainRoundFloatToInt(value[px]));
+                const float wx = bx == 0 ? 1.0f - wxPrev[px] : wxPrev[px];
+                degrainAccumulateWeightedSampleFp32(&sampleSum[px], &weightSum[px], sample, wx * wy);
+            }
+        }
+    }
+    uint32_t packed = 0;
+    #pragma unroll
+    for (int px = 0; px < 4; ++px) {
+        const int result = degrainFinalizeWeightedSampleFp32(sampleSum[px], weightSum[px], srcSample[px]);
+        packed |= (uint32_t)degrainClampPixel<uint8_t>(result) << (px * 8);
+    }
+    auto *dstRow = dst + y * dstPitch + x;
+    if ((reinterpret_cast<uintptr_t>(dstRow) & 3u) == 0u) {
+        *reinterpret_cast<uint32_t *>(dstRow) = packed;
+    } else {
+        #pragma unroll
+        for (int px = 0; px < 4; ++px) {
+            dstRow[px] = (uint8_t)(packed >> (px * 8));
+        }
+    }
 }
 
 template<typename TypePixel, int refs, bool useMixPlan, bool fixedLayout = false>
@@ -4096,26 +4216,41 @@ static __global__ void kernel_degrain_degrain_overlap_plane_ramp_cuda(
     const int pel,
     const int subpelInterp,
     const float *mixPlan) {
-    const int globalX = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr bool useFourPixels = fixedLayout && sizeof(TypePixel) == 1 && refs == 2 && useMixPlan;
+    constexpr int pixelsPerThread = useFourPixels ? 4 : 1;
+    const int globalX = ((int)blockIdx.x * blockDim.x + threadIdx.x) * pixelsPerThread;
     const int globalY = (int)blockIdx.y * blockDim.y + threadIdx.y;
-    degrainDegrainOverlapPlaneRampGeneric<TypePixel, refs, useMixPlan>(
-        dst, dst_pitch,
-        cur, cur_pitch,
-        refBackward1, refForward1,
-        refBackward2, refForward2,
-        refBackward3, refForward3,
-        refBackward4, refForward4,
-        refBackward5, refForward5,
-        width, height,
-        mv,
-        blocksX, blocksY,
-        fixedLayout ? 32 : blockSize, fixedLayout ? 16 : overlap, fixedLayout ? 16 : step,
-        coveredWidth, coveredHeight,
-        fixedLayout ? 1 : planeScaleX, fixedLayout ? 1 : planeScaleY,
-        windowRamp, sad, temporalMixPrior, thsad, disableMask,
-        0, 0, 0,
-        globalX, globalY,
-        fixedLayout ? 1 : pel, subpelInterp, mixPlan);
+    if constexpr (useFourPixels) {
+        if (globalX >= width || globalY >= height) return;
+        if (globalX <= min(width, coveredWidth) - 4 && globalY < coveredHeight
+            && blocksX > 0 && blocksY > 0) {
+            degrainDegrainOverlapPlaneRampFixedU8x4(reinterpret_cast<uint8_t *>(dst), dst_pitch, cur, cur_pitch,
+                refBackward1, refForward1, width, height, globalX, globalY, mv, blocksX, blocksY, windowRamp, mixPlan);
+            return;
+        }
+    }
+    // 右端や合成範囲外のグループは画素ごとに従来の処理を行う。
+    #pragma unroll 1
+    for (int px = 0; px < pixelsPerThread; ++px) {
+        degrainDegrainOverlapPlaneRampGeneric<TypePixel, refs, useMixPlan>(
+            dst, dst_pitch,
+            cur, cur_pitch,
+            refBackward1, refForward1,
+            refBackward2, refForward2,
+            refBackward3, refForward3,
+            refBackward4, refForward4,
+            refBackward5, refForward5,
+            width, height,
+            mv,
+            blocksX, blocksY,
+            fixedLayout ? 32 : blockSize, fixedLayout ? 16 : overlap, fixedLayout ? 16 : step,
+            coveredWidth, coveredHeight,
+            fixedLayout ? 1 : planeScaleX, fixedLayout ? 1 : planeScaleY,
+            windowRamp, sad, temporalMixPrior, thsad, disableMask,
+            0, 0, 0,
+            globalX + px, globalY,
+            fixedLayout ? 1 : pel, subpelInterp, mixPlan);
+    }
 }
 
 static RGY_ERR launchNVEncDegrainDegrainOverlapPlaneRampImpl(
@@ -4136,8 +4271,10 @@ static RGY_ERR launchNVEncDegrainDegrainOverlapPlaneRampImpl(
     const int refs, const int pel, const int subpelInterp, cudaStream_t stream) {
     const dim3 block(32, 8);
     const dim3 grid(divCeil(width, (int)block.x), divCeil(height, (int)block.y));
+    // カーネル側のuseFourPixelsと同じ条件のときだけ、1スレッド4画素のgridにする。
+    const dim3 grid4(divCeil(width, (int)block.x * 4), grid.y);
 #define LAUNCH_DEGRAIN_RAMP(TYPE, REFS, USE_PLAN, FIXED_LAYOUT) do { \
-    kernel_degrain_degrain_overlap_plane_ramp_cuda<TYPE, REFS, USE_PLAN, FIXED_LAYOUT><<<grid, block, 0, stream>>>( \
+    kernel_degrain_degrain_overlap_plane_ramp_cuda<TYPE, REFS, USE_PLAN, FIXED_LAYOUT><<<(FIXED_LAYOUT && sizeof(TYPE) == 1 && REFS == 2 && USE_PLAN) ? grid4 : grid, block, 0, stream>>>( \
         reinterpret_cast<TYPE *>(dst), dstPitch, \
         cur, curPitch, \
         refBackward1, refForward1, \
