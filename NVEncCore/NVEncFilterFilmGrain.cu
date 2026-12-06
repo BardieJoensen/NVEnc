@@ -1401,6 +1401,11 @@ struct NVEncFilterFilmGrain::AnalyzerState {
     // caps, which must not change when the quiet-chroma guard runs, so this
     // receives every luma preserveRange production would make.
     fgsmodel::FilmGrainSourceCaps lumaGate;
+    // dark-area=2 only: the caps dark-area=1 would hold. They keep driving the
+    // source blend, so the base picture stays exactly the dark-area=1 base
+    // while the relaxed caps above shape only the signalled grain curve.
+    fgsmodel::FilmGrainSourceCaps blendSourceCaps;
+    fgsmodel::FilmGrainSourceCaps blendCleanCaps;
     bool sourceFallbackActive;
     int fidelityRecoveryFrames;
 
@@ -1414,7 +1419,7 @@ struct NVEncFilterFilmGrain::AnalyzerState {
         if (framesSinceModelUpdate < std::numeric_limits<int>::max()) ++framesSinceModelUpdate;
     }
     void clear(const bool resetRecovery = false) {
-        if (resetRecovery) { synthesisRecovery.reset(); sourceCaps.reset(); cleanCaps.reset(); lumaGate.reset(); }
+        if (resetRecovery) { synthesisRecovery.reset(); sourceCaps.reset(); cleanCaps.reset(); lumaGate.reset(); blendSourceCaps.reset(); blendCleanCaps.reset(); }
         history.clear();
         previousBlockMeans.clear();
         stableNoise = 0.0f;
@@ -2630,6 +2635,11 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
     m_state->sourceCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
     m_state->cleanCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
     m_state->lumaGate.advance(modelValid && (freshFitValid || diagnostics.freshModel));
+    const bool splitCaps = prm->filmGrain.darkAreaRule && prm->filmGrain.darkAreaCeiling >= 255;
+    if (splitCaps) {
+        m_state->blendSourceCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
+        m_state->blendCleanCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
+    }
     if (modelValid && params.applyGrain) {
         float predicted[3][FGS_STRENGTH_LUT_SIZE];
         const uint8_t *values[3] = { params.pointYValue, params.pointCbValue, params.pointCrValue };
@@ -2656,6 +2666,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     std::min(8, blockHeight - (region / 4) * 8));
                 if (gain < 1.0) {
                     m_state->sourceCaps.preserveRange(0, first, last, gain);
+                    if (splitCaps) m_state->blendSourceCaps.preserveRange(0, first, last, gain);
                     m_state->lumaGate.preserveRange(0, first, last, gain);
                 }
             }
@@ -2676,6 +2687,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         // is mostly grainy picture (bare 10-bit contours on smooth walls).
         const int darkCeiling = prm->filmGrain.darkAreaCeiling;
         std::array<double, 256> darkCleanArea = {}, darkGrainyArea = {};
+        std::array<double, 256> blendCleanArea = {}, blendGrainyArea = {}; // dark-area=1 vote, for the source blend under dark-area=2
         if (prm->filmGrain.darkAreaRule) {
             for (int i = 0; i < blockCount; ++i) {
                 const int blockWidth = std::min(FGS_BLOCK_SIZE, luma.width - (i % m_blocksX) * FGS_BLOCK_SIZE);
@@ -2695,6 +2707,12 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     const double parentLimit = darkCeiling >= 255 ? 0.4 : 0.5;
                     const bool parentClean = blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= parentLimit;
                     const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3 || parentClean;
+                    if (splitCaps) {
+                        const bool blendClean = clean || (blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= 0.5);
+                        auto& blendArea = blendClean ? blendCleanArea : blendGrainyArea;
+                        const double blendShare = static_cast<double>(width) * height / (hi - lo + 1);
+                        for (int code = lo; code <= hi; ++code) blendArea[code] += blendShare;
+                    }
                     // dark-area=2: detail is not grain. A region far above the
                     // modelled grain level (edges, drawn texture) says nothing
                     // about whether its brightness carries grain, so it abstains;
@@ -2718,6 +2736,15 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             for (int code = first; code <= last; ++code) {
                 clean += darkCleanArea[code];
                 grainy += darkGrainyArea[code];
+            }
+            return grainy > clean;
+        };
+        auto blendGrainyDominates = [&](const int plane, const int first, const int last) {
+            if (plane != 0 || last > 40) return false;
+            double clean = 0.0, grainy = 0.0;
+            for (int code = first; code <= last; ++code) {
+                clean += blendCleanArea[code];
+                grainy += blendGrainyArea[code];
             }
             return grainy > clean;
         };
@@ -2757,8 +2784,12 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 const bool activeLuma = sourceLumaMean > 20.0 && sourceLumaMean < 232.0;
                 const bool constantSource = plane ? sigma == 0.0 && activeLuma : evidence.minCode == evidence.maxCode;
                 const bool darkGrainy = darkGrainyDominates(plane, first, last);
+                const bool blendGrainy = splitCaps && blendGrainyDominates(plane, first, last);
                 if (constantSource && modeled > 0.0 && !darkGrainy) {
                     m_state->cleanCaps.preserveRange(plane, first, last, 0.0);
+                }
+                if (splitCaps && constantSource && modeled > 0.0 && !blendGrainy) {
+                    m_state->blendCleanCaps.preserveRange(plane, first, last, 0.0);
                 }
                 // Merely quiet neutral chroma in clipped black/white regions is
                 // not evidence about the active image's colour noise at
@@ -2780,6 +2811,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     // Retain source-supported variance; a quiet but nonzero
                     // source is not a reason to force its whole range to zero.
                     if (!darkGrainy) m_state->sourceCaps.preserveRange(plane, first, last, sigma / modeled);
+                    if (splitCaps && !blendGrainy) m_state->blendSourceCaps.preserveRange(plane, first, last, sigma / modeled);
                     if (!plane) m_state->lumaGate.preserveRange(0, first, last, sigma / modeled);
                 }
             };
@@ -2805,13 +2837,29 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
     // from clean-source levels, so the extra knots a clean notch takes from
     // the AV1 point budget do not blend source grain in everywhere.
     NV_ENC_FILM_GRAIN_PARAMS_AV1 sourceParams = params;
+    // dark-area=2: the curve under the dark-area=1 caps; only the source blend reads it.
+    NV_ENC_FILM_GRAIN_PARAMS_AV1 blendParams = params;
+    bool blendCurveLimited = false;
+    const bool splitBlend = prm->filmGrain.darkAreaRule && prm->filmGrain.darkAreaCeiling >= 255;
+    const auto& blendSourceCaps = splitBlend ? m_state->blendSourceCaps : m_state->sourceCaps;
+    const auto& blendCleanCaps = splitBlend ? m_state->blendCleanCaps : m_state->cleanCaps;
+    if (modelValid && params.applyGrain && splitBlend) {
+        auto caps = blendSourceCaps;
+        caps.limitTo(blendCleanCaps);
+        blendParams.numYPoints = caps.refitCurve(0, blendParams.pointYValue, blendParams.pointYScaling,
+            blendParams.numYPoints, 14, blendCurveLimited);
+        blendParams.numCbPoints = caps.refitCurve(1, blendParams.pointCbValue, blendParams.pointCbScaling,
+            blendParams.numCbPoints, 10, blendCurveLimited);
+        blendParams.numCrPoints = caps.refitCurve(2, blendParams.pointCrValue, blendParams.pointCrScaling,
+            blendParams.numCrPoints, 10, blendCurveLimited);
+    }
     if (modelValid && params.applyGrain) {
         bool sourceOnlyLimited = false;
-        sourceParams.numYPoints = m_state->sourceCaps.refitCurve(0, sourceParams.pointYValue, sourceParams.pointYScaling,
+        sourceParams.numYPoints = blendSourceCaps.refitCurve(0, sourceParams.pointYValue, sourceParams.pointYScaling,
             sourceParams.numYPoints, 14, sourceOnlyLimited);
-        sourceParams.numCbPoints = m_state->sourceCaps.refitCurve(1, sourceParams.pointCbValue, sourceParams.pointCbScaling,
+        sourceParams.numCbPoints = blendSourceCaps.refitCurve(1, sourceParams.pointCbValue, sourceParams.pointCbScaling,
             sourceParams.numCbPoints, 10, sourceOnlyLimited);
-        sourceParams.numCrPoints = m_state->sourceCaps.refitCurve(2, sourceParams.pointCrValue, sourceParams.pointCrScaling,
+        sourceParams.numCrPoints = blendSourceCaps.refitCurve(2, sourceParams.pointCrValue, sourceParams.pointCrScaling,
             sourceParams.numCrPoints, 10, sourceOnlyLimited);
         auto caps = m_state->sourceCaps;
         caps.limitTo(m_state->cleanCaps);
@@ -2928,7 +2976,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             return sts;
         }
     }
-    if (modelValid && params.applyGrain && sourceCurveLimited) {
+    if (modelValid && params.applyGrain && (splitBlend ? blendCurveLimited : sourceCurveLimited)) {
         // Reproduce the same integer scaling on the original curve, then use
         // the actual signalled ratio. Couple it to any earlier scalar source
         // retention/recovery; reducing synthesis alone would blur the picture.
@@ -2950,14 +2998,15 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         };
         scaleLikeOutput(unlimitedParams);
         scaleLikeOutput(sourceParams);
+        if (splitBlend) scaleLikeOutput(blendParams);
         auto blendLut=static_cast<float *>(m_sourceBlendLut->ptrHost);
         for (int plane=0;plane<3;++plane) {
             float original[FGS_STRENGTH_LUT_SIZE], limited[FGS_STRENGTH_LUT_SIZE], sourceLimited[FGS_STRENGTH_LUT_SIZE];
             build_strength_lut(unlimitedParams,bitDepth,original,plane,diagnostics.templateGain[plane]);
-            build_strength_lut(params,bitDepth,limited,plane,diagnostics.templateGain[plane]);
+            build_strength_lut(splitBlend ? blendParams : params,bitDepth,limited,plane,diagnostics.templateGain[plane]);
             build_strength_lut(sourceParams,bitDepth,sourceLimited,plane,diagnostics.templateGain[plane]);
             for (int x=0;x<FGS_STRENGTH_LUT_SIZE;++x) {
-                if (m_state->cleanCaps.gain(plane, x) >= 1.0) limited[x] = sourceLimited[x];
+                if (blendCleanCaps.gain(plane, x) >= 1.0) limited[x] = sourceLimited[x];
             }
             const double retained=plane==0 ? blendRetained : 0.0;
             const double prior=std::sqrt(std::max(0.0,1.0-recoveryGain*recoveryGain*(1.0-retained*retained)));
