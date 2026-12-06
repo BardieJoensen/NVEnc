@@ -101,6 +101,11 @@ public:
         for (auto& plane : gains_) plane.fill(1.0);
         for (auto& plane : holds_) plane.fill(0);
     }
+    void resetPlane(int plane) {
+        if (plane < 0 || plane >= 3) return;
+        gains_[plane].fill(1.0);
+        holds_[plane].fill(0);
+    }
     void advance(bool freshFit) {
         if (!freshFit) return;
         for (int p = 0; p < 3; ++p) for (int x = 0; x < 256; ++x) {

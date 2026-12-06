@@ -2391,9 +2391,9 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             // shot's own evidence attacks again on its first frame.
             if (prm->filmGrain.darkAreaRule && prm->filmGrain.darkAreaCeiling >= 255
                 && (motionSceneCut || spatialSceneCut)) {
-                m_state->sourceCaps.reset();
-                m_state->cleanCaps.reset();
-                m_state->lumaGate.reset();
+                // Luma only: chroma caps and the chroma gate stay as dark-area=1.
+                m_state->sourceCaps.resetPlane(0);
+                m_state->cleanCaps.resetPlane(0);
             }
         }
     }
