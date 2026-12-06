@@ -66,6 +66,7 @@ struct NVEncFilmGrainAnalyzerConfig {
                                // is scaled by sqrt(1 - retain^2) so total grain variance is preserved
     float autoRetainMax;       // caps automatic residual blending; source fallback remains independent
     float retainLowpassSigma;  // 0 = off; otherwise retain only the Gaussian-lowpassed (sigma px) luma residual as detail
+    int darkAreaCeiling;       // highest 8-bit luma code the dark-area rule covers (40; 255 with dark-area=2)
     bool darkAreaRule;         // let grainy dark picture outweigh clean dark areas when capping luma at codes <= 40
     float denoiseLevel;
     int denoisePasses;

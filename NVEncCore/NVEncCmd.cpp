@@ -328,9 +328,10 @@ tstring encoder_help() {
         _T("                                  retain-lp=0|0.5-8      experimental: retain only the Gaussian-lowpassed\n")
         _T("                                   (sigma in pixels) residual; the retained part counts as\n")
         _T("                                   detail, so synthesis is not reduced (default: 0 = off)\n")
-        _T("                                  dark-area=0|1          experimental: skip the luma clean-source\n")
+        _T("                                  dark-area=0|1|2        experimental: skip the luma clean-source\n")
         _T("                                   caps at codes <= 40 where grainy dark picture outweighs\n")
-        _T("                                   the clean dark area (default: 0 = off)\n")
+        _T("                                   the clean dark area; 2 = at every luma code\n")
+        _T("                                   (default: 0 = off)\n")
         _T("                                  range-clip=1|0         1 (default): on limited-range video the\n")
         _T("                                   decoder clamps grained frames to 16-235 (chroma 16-240);\n")
         _T("                                   0: no clamp, source values outside that range survive\n")
@@ -1314,8 +1315,8 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 continue;
             }
             if (param_arg == _T("dark-area")) {
-                if (param_val == _T("0") || param_val == _T("1")) {
-                    pParams->av1.filmGrainDarkArea = param_val == _T("1");
+                if (param_val == _T("0") || param_val == _T("1") || param_val == _T("2")) {
+                    pParams->av1.filmGrainDarkArea = param_val == _T("2") ? 2 : param_val == _T("1");
                 } else {
                     print_cmd_error_invalid_value(tstring(option_name) + _T(" dark-area="), param_val);
                     return 1;
@@ -2009,7 +2010,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
                 }
                 if (pParams->av1.filmGrainDarkArea != 0) {
                     if (needComma) cmd << _T(",");
-                    cmd << _T("dark-area=1");
+                    cmd << _T("dark-area=") << pParams->av1.filmGrainDarkArea;
                     needComma = true;
                 }
                 if (pParams->av1.filmGrainRangeClip != 1) {

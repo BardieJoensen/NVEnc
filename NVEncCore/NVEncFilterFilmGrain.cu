@@ -1437,7 +1437,7 @@ struct NVEncFilterFilmGrain::AnalyzerState {
 
 NVEncFilmGrainAnalyzerConfig::NVEncFilmGrainAnalyzerConfig() :
     enable(true), analyzeChroma(true), clipToRestrictedRange(true), restrictedBlackFloor(false),
-    denoiser(FGS_DENOISE_FFT3D), fft3dTemporal(1), motionRefs(2), residualRetain(0.0f), autoRetainMax(0.5f), retainLowpassSigma(0.0f), darkAreaRule(false), denoiseLevel(0.0f),
+    denoiser(FGS_DENOISE_FFT3D), fft3dTemporal(1), motionRefs(2), residualRetain(0.0f), autoRetainMax(0.5f), retainLowpassSigma(0.0f), darkAreaCeiling(40), darkAreaRule(false), denoiseLevel(0.0f),
     denoisePasses(2), modelWindow(8), minModelFrames(1), minFlatBlocks(8),
     minFlatFraction(0.02f), minNoiseLevel(0.5f), maxNoiseLevel(50.0f) {
 }
@@ -1454,6 +1454,7 @@ bool NVEncFilmGrainAnalyzerConfig::operator==(const NVEncFilmGrainAnalyzerConfig
         && autoRetainMax == other.autoRetainMax
         && retainLowpassSigma == other.retainLowpassSigma
         && darkAreaRule == other.darkAreaRule
+        && darkAreaCeiling == other.darkAreaCeiling
         && denoiseLevel == other.denoiseLevel
         && denoisePasses == other.denoisePasses
         && modelWindow == other.modelWindow
@@ -1476,7 +1477,7 @@ tstring NVEncFilmGrainAnalyzerConfig::print() const {
         residualRetain < 0.0f ? strsprintf(_T(", retain=auto, retain-max=%.2f"), autoRetainMax).c_str()
             : (residualRetain > 0.0f ? strsprintf(_T(", retain=%.2f"), residualRetain).c_str() : _T("")),
         retainLowpassSigma > 0.0f ? strsprintf(_T(", retain-lp=%.2f"), retainLowpassSigma).c_str() : _T(""),
-        darkAreaRule ? _T(", dark-area=1") : _T(""),
+        darkAreaRule ? (darkAreaCeiling >= 255 ? _T(", dark-area=2") : _T(", dark-area=1")) : _T(""),
         restrictedBlackFloor ? _T(", range-clip=0") : _T(""));
 }
 
@@ -2660,7 +2661,10 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         // (constant or quiet) and grainy 16x16 regions. Built before any guard
         // runs so the decision cannot depend on raster order. A region's area
         // is spread evenly over its code span so every pixel counts once.
-        constexpr int darkCeiling = 40;
+        // dark-area=2 lifts the ceiling to every luma code: a few constant or
+        // quiet regions must not switch grain off for a brightness range that
+        // is mostly grainy picture (bare 10-bit contours on smooth walls).
+        const int darkCeiling = prm->filmGrain.darkAreaCeiling;
         std::array<double, 256> darkCleanArea = {}, darkGrainyArea = {};
         if (prm->filmGrain.darkAreaRule) {
             for (int i = 0; i < blockCount; ++i) {
