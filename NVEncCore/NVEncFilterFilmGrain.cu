@@ -2380,6 +2380,16 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             || source->timestamp <= m_state->lastTimestamp) {
             m_state->clear();
             sceneReset = true;
+            // dark-area=2: source evidence from the previous shot says nothing
+            // about this one. Without this, a clean range of the old shot holds
+            // grain off for the first ~40 frames of the new shot. The new
+            // shot's own evidence attacks again on its first frame.
+            if (prm->filmGrain.darkAreaRule && prm->filmGrain.darkAreaCeiling >= 255
+                && (motionSceneCut || spatialSceneCut)) {
+                m_state->sourceCaps.reset();
+                m_state->cleanCaps.reset();
+                m_state->lumaGate.reset();
+            }
         }
     }
     m_state->previousBlockMeans.resize(blockCount);
@@ -2680,7 +2690,10 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     // r2: a smooth gradient has raw 16x16 sigma above 0.3 from its
                     // slope; production protects it through the 32x32 detrended
                     // check (sigma limit 0.5), so it counts as clean here too.
-                    const bool parentClean = blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= 0.5;
+                    // dark-area=2 votes with 0.4: a clean 8-bit ramp detrends to about
+                    // 0.29, while fine grain of 0.4-0.5 on a smooth wall is real.
+                    const double parentLimit = darkCeiling >= 255 ? 0.4 : 0.5;
+                    const bool parentClean = blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= parentLimit;
                     const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3 || parentClean;
                     auto& area = clean ? darkCleanArea : darkGrainyArea;
                     const double share = static_cast<double>(width) * height / (hi - lo + 1);
