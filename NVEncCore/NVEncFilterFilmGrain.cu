@@ -2695,6 +2695,15 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     const double parentLimit = darkCeiling >= 255 ? 0.4 : 0.5;
                     const bool parentClean = blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= parentLimit;
                     const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3 || parentClean;
+                    // dark-area=2: detail is not grain. A region far above the
+                    // modelled grain level (edges, drawn texture) says nothing
+                    // about whether its brightness carries grain, so it abstains;
+                    // otherwise cartoon artwork outvotes its own flat areas and
+                    // loses base detail to the denoiser (Regular Show, 2026-12-06).
+                    if (!clean && darkCeiling >= 255) {
+                        const double modeled = film_grain_range_peak(predicted[0], values[0], counts[0], lo, hi) / depthScale;
+                        if (evidence.sigma / depthScale > 2.0 * modeled + 0.5) continue;
+                    }
                     auto& area = clean ? darkCleanArea : darkGrainyArea;
                     const double share = static_cast<double>(width) * height / (hi - lo + 1);
                     for (int code = lo; code <= hi; ++code) area[code] += share;
