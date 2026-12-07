@@ -1315,8 +1315,8 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 continue;
             }
             if (param_arg == _T("dark-area")) {
-                if (param_val == _T("0") || param_val == _T("1") || param_val == _T("2")) {
-                    pParams->av1.filmGrainDarkArea = param_val == _T("2") ? 2 : param_val == _T("1");
+                if (param_val == _T("0") || param_val == _T("1") || param_val == _T("2") || param_val == _T("3") || param_val == _T("4")) {
+                    pParams->av1.filmGrainDarkArea = param_val == _T("4") ? 4 : param_val == _T("3") ? 3 : param_val == _T("2") ? 2 : param_val == _T("1");
                 } else {
                     print_cmd_error_invalid_value(tstring(option_name) + _T(" dark-area="), param_val);
                     return 1;

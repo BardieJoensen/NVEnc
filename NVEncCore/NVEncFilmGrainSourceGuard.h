@@ -235,6 +235,7 @@ public:
             gains_[p][x] = std::min(gains_[p][x], other.gains_[p][x]);
     }
     double gain(int plane, int x) const { return gains_[plane][x]; }
+    void setGain(int plane, int x, double gain) { gains_[plane][x] = std::max(0.0, std::min(1.0, gain)); }
     bool hasProtection(int plane) const {
         return std::any_of(gains_[plane].begin(), gains_[plane].end(),
             [](double gain) { return gain < 1.0; });
@@ -242,6 +243,51 @@ public:
 private:
     std::array<std::array<double, 256>, 3> gains_;
     std::array<std::array<uint8_t, 256>, 3> holds_;
+};
+
+// dark-area=3 (experimental): luma source evidence held as an absolute
+// strength ceiling (8-bit sigma) per code instead of a gain relative to the
+// model of the frame that raised it. A gain outlives its model: when a shot's
+// first fit overshoots and later fits come down, the held gain cuts the
+// corrected model a second time (Pantheon S02E04, 2026-12-07).
+class FilmGrainStrengthCeiling {
+public:
+    static constexpr int holdFrames = 24;
+    static constexpr int rampFrames = 16;
+    FilmGrainStrengthCeiling() { reset(); }
+    void reset() {
+        ceilings_.fill(std::numeric_limits<double>::infinity());
+        holds_.fill(0);
+    }
+    // modeled: this frame's unlimited strength per code, in the ceiling's unit.
+    template<typename ModeledAt>
+    void advance(bool freshFit, ModeledAt modeledAt) {
+        if (!freshFit) return;
+        for (int x = 0; x < 256; ++x) {
+            if (holds_[x]) { --holds_[x]; continue; }
+            if (!std::isfinite(ceilings_[x])) continue;
+            const double modeled = modeledAt(x);
+            ceilings_[x] += std::max(modeled, 0.05) / rampFrames;
+            if (ceilings_[x] >= modeled) ceilings_[x] = std::numeric_limits<double>::infinity();
+        }
+    }
+    void preserveRange(int begin, int end, double sigma) {
+        begin = std::max(0, begin);
+        end = std::min(255, end);
+        sigma = std::max(0.0, sigma);
+        for (int x = begin; x <= end; ++x) {
+            ceilings_[x] = std::min(ceilings_[x], sigma);
+            holds_[x] = holdFrames;
+        }
+    }
+    double ceiling(int x) const { return ceilings_[x]; }
+    double gain(int x, double modeled) const {
+        if (!std::isfinite(ceilings_[x]) || !(modeled > 0.0)) return 1.0;
+        return std::min(1.0, ceilings_[x] / modeled);
+    }
+private:
+    std::array<double, 256> ceilings_;
+    std::array<uint8_t, 256> holds_;
 };
 
 } // namespace fgsmodel
