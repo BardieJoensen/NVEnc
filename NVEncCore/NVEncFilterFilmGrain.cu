@@ -2800,8 +2800,14 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 const double sourceLumaMean = evidence.mean / depthScale;
                 const bool activeLuma = sourceLumaMean > 20.0 && sourceLumaMean < 232.0;
                 const bool constantSource = plane ? sigma == 0.0 && activeLuma : evidence.minCode == evidence.maxCode;
-                const bool darkGrainy = darkGrainyDominates(plane, first, last);
                 const bool blendGrainy = splitCaps && blendGrainyDominates(plane, first, last);
+                // dark-area=2 only relaxes dark-area=1. Where the level-1 vote (codes up to
+                // 40, no abstention) skips a cap, level 2 skips it too: detail that abstains
+                // from the level-2 vote must not let clean areas cap a dark range that level 1
+                // keeps grainy (28 Days Later near black, 2026-12-13). Every level-2 cap is
+                // then also a level-1 cap, so the signalled luma gain is never below the
+                // gain the source blend reads.
+                const bool darkGrainy = darkGrainyDominates(plane, first, last) || blendGrainy;
                 if (constantSource && modeled > 0.0 && !darkGrainy) {
                     m_state->cleanCaps.preserveRange(plane, first, last, 0.0);
                 }
@@ -2993,7 +2999,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             return sts;
         }
     }
-    if (modelValid && params.applyGrain && (splitBlend ? (blendCurveLimited || sourceCurveLimited) : sourceCurveLimited)) {
+    if (modelValid && params.applyGrain && (splitBlend ? blendCurveLimited : sourceCurveLimited)) {
         // Reproduce the same integer scaling on the original curve, then use
         // the actual signalled ratio. Couple it to any earlier scalar source
         // retention/recovery; reducing synthesis alone would blur the picture.
@@ -3024,20 +3030,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             build_strength_lut(sourceParams,bitDepth,sourceLimited,plane,diagnostics.templateGain[plane]);
             for (int x=0;x<FGS_STRENGTH_LUT_SIZE;++x) {
                 if (blendCleanCaps.gain(plane, x) >= 1.0) limited[x] = sourceLimited[x];
-            }
-            if (splitBlend && plane == 0) {
-                // dark-area=2: the blend reads the dark-area=1 caps. Where the signalled
-                // luma curve is capped harder than those (detail that abstains from the
-                // level-2 vote can turn a dark range clean that level 1 votes grainy), the
-                // decoder synthesises less than this blend assumes: return the source for
-                // the signalled strength there, or the range plays bare and denoised.
-                float signalled[FGS_STRENGTH_LUT_SIZE];
-                build_strength_lut(params,bitDepth,signalled,plane,diagnostics.templateGain[plane]);
-                for (int x=0;x<FGS_STRENGTH_LUT_SIZE;++x) {
-                    const double level2=std::min(m_state->sourceCaps.gain(plane, x), m_state->cleanCaps.gain(plane, x));
-                    const double level1=std::min(blendSourceCaps.gain(plane, x), blendCleanCaps.gain(plane, x));
-                    if (level2 < level1) limited[x]=std::min(limited[x], signalled[x]);
-                }
             }
             const double retained=plane==0 ? blendRetained : 0.0;
             const double prior=std::sqrt(std::max(0.0,1.0-recoveryGain*recoveryGain*(1.0-retained*retained)));
