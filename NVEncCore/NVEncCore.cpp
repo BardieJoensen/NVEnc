@@ -3601,8 +3601,7 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
         param->filmGrain.autoRetainMax = inputParam->av1.filmGrainRetainMax;
         param->filmGrain.retainLowpassSigma = inputParam->av1.filmGrainRetainLp;
         param->filmGrain.darkAreaRule = inputParam->av1.filmGrainDarkArea != 0;
-        // 255 = dark-area=2; 256 and 257 carry the experimental levels 3 and 4 (every luma code as well).
-        param->filmGrain.darkAreaCeiling = inputParam->av1.filmGrainDarkArea >= 2 ? 253 + inputParam->av1.filmGrainDarkArea : 40;
+        param->filmGrain.darkAreaCeiling = inputParam->av1.filmGrainDarkArea == 2 ? 255 : 40;
         auto filmGrainVui = inputParam->common.out_vui;
         filmGrainVui.apply_auto(VuiFiltered, inputFrame.height);
         // range-clip=0: never ask the decoder to clamp grained frames to 16-235/240 (it would also

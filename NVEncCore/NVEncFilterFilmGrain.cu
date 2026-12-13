@@ -1406,8 +1406,6 @@ struct NVEncFilterFilmGrain::AnalyzerState {
     // while the relaxed caps above shape only the signalled grain curve.
     fgsmodel::FilmGrainSourceCaps blendSourceCaps;
     fgsmodel::FilmGrainSourceCaps blendCleanCaps;
-    // dark-area=3 only: luma evidence for the signalled curve, as absolute ceilings.
-    fgsmodel::FilmGrainStrengthCeiling lumaCeiling;
     bool sourceFallbackActive;
     int fidelityRecoveryFrames;
 
@@ -1421,7 +1419,7 @@ struct NVEncFilterFilmGrain::AnalyzerState {
         if (framesSinceModelUpdate < std::numeric_limits<int>::max()) ++framesSinceModelUpdate;
     }
     void clear(const bool resetRecovery = false) {
-        if (resetRecovery) { synthesisRecovery.reset(); sourceCaps.reset(); cleanCaps.reset(); lumaGate.reset(); blendSourceCaps.reset(); blendCleanCaps.reset(); lumaCeiling.reset(); }
+        if (resetRecovery) { synthesisRecovery.reset(); sourceCaps.reset(); cleanCaps.reset(); lumaGate.reset(); blendSourceCaps.reset(); blendCleanCaps.reset(); }
         history.clear();
         previousBlockMeans.clear();
         stableNoise = 0.0f;
@@ -1484,7 +1482,7 @@ tstring NVEncFilmGrainAnalyzerConfig::print() const {
         residualRetain < 0.0f ? strsprintf(_T(", retain=auto, retain-max=%.2f"), autoRetainMax).c_str()
             : (residualRetain > 0.0f ? strsprintf(_T(", retain=%.2f"), residualRetain).c_str() : _T("")),
         retainLowpassSigma > 0.0f ? strsprintf(_T(", retain-lp=%.2f"), retainLowpassSigma).c_str() : _T(""),
-        darkAreaRule ? (darkAreaCeiling >= 255 ? strsprintf(_T(", dark-area=%d"), darkAreaCeiling - 253).c_str() : _T(", dark-area=1")) : _T(""),
+        darkAreaRule ? (darkAreaCeiling >= 255 ? _T(", dark-area=2") : _T(", dark-area=1")) : _T(""),
         restrictedBlackFloor ? _T(", range-clip=0") : _T(""));
 }
 
@@ -2200,13 +2198,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         // start normally. Actual low-confidence/repeated-source rejection
         // still owns the existing hold and gradual synthesis recovery.
         const bool trainingWarmup = !trainingReady && trainingCandidates >= requiredBlocks;
-        // dark-area=4 (experimental): a picture without adjacent training
-        // history (a cut, or a flash of light) is not a rejected estimate
-        // either, however few flat blocks it has. Arming the 24-fit hold on it
-        // keeps synthesis off for a whole strobing scene (The Odyssey, smoke
-        // at 6,743 s: no grain parameters on 220 of 336 frames).
-        const bool historyGap = !trainingReady && prm->filmGrain.darkAreaRule && prm->filmGrain.darkAreaCeiling >= 257;
-        if (!trainingWarmup && !historyGap) m_state->synthesisRecovery.preserveSource();
+        if (!trainingWarmup) m_state->synthesisRecovery.preserveSource();
         AddMessage(RGY_LOG_DEBUG, _T("fgs-model frame=%d pts=%lld reliable=0 reset=%d flat=%d/%d window=0 trainingReady=%d excludedTraining=%d\n"),
             source->inputFrameId, static_cast<long long>(source->timestamp),
             diagnostics.sceneReset ? 1 : 0, diagnostics.flatBlocks, diagnostics.totalBlocks,
@@ -2402,7 +2394,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 // Luma only: chroma caps and the chroma gate stay as dark-area=1.
                 m_state->sourceCaps.resetPlane(0);
                 m_state->cleanCaps.resetPlane(0);
-                m_state->lumaCeiling.reset();
             }
         }
     }
@@ -2649,10 +2640,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         m_state->blendSourceCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
         m_state->blendCleanCaps.advance(modelValid && (freshFitValid || diagnostics.freshModel));
     }
-    // dark-area=3: luma evidence goes to absolute ceilings; sourceCaps and
-    // cleanCaps then hold chroma only. The blend caps are untouched.
-    const bool absLuma = prm->filmGrain.darkAreaRule && prm->filmGrain.darkAreaCeiling >= 256;
-    std::array<double, 256> modeledLuma = {};
     if (modelValid && params.applyGrain) {
         float predicted[3][FGS_STRENGTH_LUT_SIZE];
         const uint8_t *values[3] = { params.pointYValue, params.pointCbValue, params.pointCrValue };
@@ -2660,14 +2647,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
         for (int plane = 0; plane < 3; ++plane) {
             build_strength_lut(params, bitDepth, predicted[plane], plane, diagnostics.templateGain[plane]);
         }
-        for (int x = 0; x < 256; ++x) modeledLuma[x] = predicted[0][x] / depthScale;
-        if (absLuma) {
-            m_state->lumaCeiling.advance(freshFitValid || diagnostics.freshModel, [&](int x) { return modeledLuma[x]; });
-        }
-        // dark-area=3: clean-class luma evidence per code, as an area-weighted
-        // histogram of region sigma (bins of 0.01, 8-bit scale; bin 0 = constant).
-        constexpr int cleanBins = 52;
-        std::vector<double> cleanHistogram(absLuma ? 256 * cleanBins : 0, 0.0);
         // A brightness model fitted to textured areas must not extrapolate
         // strong grain onto a thin smooth highlight or cleaner source detail.
         // Bound only gross conflicts and retain the removed source residual
@@ -2686,8 +2665,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     std::min(8, blockWidth - (region % 4) * 8),
                     std::min(8, blockHeight - (region / 4) * 8));
                 if (gain < 1.0) {
-                    if (absLuma) m_state->lumaCeiling.preserveRange(first, last, gain * modeled);
-                    else m_state->sourceCaps.preserveRange(0, first, last, gain);
+                    m_state->sourceCaps.preserveRange(0, first, last, gain);
                     if (splitCaps) m_state->blendSourceCaps.preserveRange(0, first, last, gain);
                     m_state->lumaGate.preserveRange(0, first, last, gain);
                 }
@@ -2807,17 +2785,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 const bool constantSource = plane ? sigma == 0.0 && activeLuma : evidence.minCode == evidence.maxCode;
                 const bool darkGrainy = darkGrainyDominates(plane, first, last);
                 const bool blendGrainy = splitCaps && blendGrainyDominates(plane, first, last);
-                const bool ceilingPlane = absLuma && plane == 0;
-                if (ceilingPlane && !darkGrainy && (constantSource || sigma <= sigmaLimit)) {
-                    // One codec-flattened region among thousands of faintly
-                    // noisy ones must not zero their whole brightness range
-                    // (The Odyssey, 9,838 s). Every clean-class region votes
-                    // with its own sigma, black levels included.
-                    const int bin = constantSource ? 0 : std::min(cleanBins - 1, static_cast<int>(sigma * 100.0));
-                    const double share = static_cast<double>(blockWidth) * blockHeight / (last - first + 1);
-                    for (int code = first; code <= last; ++code) cleanHistogram[code * cleanBins + bin] += share;
-                }
-                if (constantSource && modeled > 0.0 && !darkGrainy && !ceilingPlane) {
+                if (constantSource && modeled > 0.0 && !darkGrainy) {
                     m_state->cleanCaps.preserveRange(plane, first, last, 0.0);
                 }
                 if (splitCaps && constantSource && modeled > 0.0 && !blendGrainy) {
@@ -2842,7 +2810,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                 if (modeled - sigma > 0.25) {
                     // Retain source-supported variance; a quiet but nonzero
                     // source is not a reason to force its whole range to zero.
-                    if (!darkGrainy && !ceilingPlane) m_state->sourceCaps.preserveRange(plane, first, last, sigma / modeled);
+                    if (!darkGrainy) m_state->sourceCaps.preserveRange(plane, first, last, sigma / modeled);
                     if (splitCaps && !blendGrainy) m_state->blendSourceCaps.preserveRange(plane, first, last, sigma / modeled);
                     if (!plane) m_state->lumaGate.preserveRange(0, first, last, sigma / modeled);
                 }
@@ -2860,27 +2828,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     protectSource(metrics[i].sourceRegions[region],
                         std::min(FGS_QUIET_SIZE, blockWidth - (region % 2) * FGS_QUIET_SIZE),
                         std::min(FGS_QUIET_SIZE, blockHeight - (region / 2) * FGS_QUIET_SIZE), 0.3);
-                }
-            }
-            if (absLuma && plane == 0) {
-                // Ceiling = the 25th area percentile of the clean class at this
-                // code. A quarter of exactly constant area (bars, flat artwork)
-                // still gives zero; the 0.25 excess allowance is production's.
-                for (int code = 0; code < 256; ++code) {
-                    const double *bins = cleanHistogram.data() + code * cleanBins;
-                    double total = 0.0;
-                    for (int b = 0; b < cleanBins; ++b) total += bins[b];
-                    if (total <= 0.0) continue;
-                    double below = 0.0;
-                    int b = 0;
-                    for (; b < cleanBins - 1; ++b) {
-                        below += bins[b];
-                        if (below >= 0.25 * total) break;
-                    }
-                    const double supported = b / 100.0;
-                    if (b == 0 ? modeledLuma[code] > 0.0 : modeledLuma[code] - supported > 0.25) {
-                        m_state->lumaCeiling.preserveRange(code, code, supported);
-                    }
                 }
             }
         }
@@ -2916,9 +2863,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             sourceParams.numCrPoints, 10, sourceOnlyLimited);
         auto caps = m_state->sourceCaps;
         caps.limitTo(m_state->cleanCaps);
-        if (absLuma) {
-            for (int x = 0; x < 256; ++x) caps.setGain(0, x, m_state->lumaCeiling.gain(x, modeledLuma[x]));
-        }
         params.numYPoints = caps.refitCurve(0, params.pointYValue, params.pointYScaling,
             params.numYPoints, 14, sourceCurveLimited);
         params.numCbPoints = caps.refitCurve(1, params.pointCbValue, params.pointCbScaling,
@@ -3161,19 +3105,6 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             static_cast<int>(params.arCoeffsCbPlus128[FGS_AR_COEFFS]) - 128,
             static_cast<int>(params.arCoeffsCrPlus128[FGS_AR_COEFFS]) - 128,
             pointsY.c_str(), pointsCb.c_str(), pointsCr.c_str());
-        if (absLuma) {
-            tstring rawY, ceilings;
-            for (uint32_t i = 0; i < unlimitedParams.numYPoints; ++i) {
-                rawY += strsprintf(_T(" %d:%d"), unlimitedParams.pointYValue[i], unlimitedParams.pointYScaling[i]);
-            }
-            for (int x = 0; x < 256; x += 4) {
-                if (std::isfinite(m_state->lumaCeiling.ceiling(x))) {
-                    ceilings += strsprintf(_T(" %d:%.2f/%.2f"), x, m_state->lumaCeiling.ceiling(x), modeledLuma[x]);
-                }
-            }
-            AddMessage(RGY_LOG_DEBUG, _T("fgs-ceiling frame=%d yraw=[%s] ceiling/modeled=[%s]\n"),
-                source->inputFrameId, rawY.c_str(), ceilings.c_str());
-        }
     }
     attachResult();
     return RGY_ERR_NONE;
