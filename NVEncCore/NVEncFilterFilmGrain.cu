@@ -2692,6 +2692,23 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             for (int i = 0; i < blockCount; ++i) {
                 const int blockWidth = std::min(FGS_BLOCK_SIZE, luma.width - (i % m_blocksX) * FGS_BLOCK_SIZE);
                 const int blockHeight = std::min(FGS_BLOCK_SIZE, luma.height - (i / m_blocksX) * FGS_BLOCK_SIZE);
+                // dark-area=2: a block that asks for a quiet-source cap in protectSource
+                // below (detrended sigma up to 0.5 and more than 0.25 under the modelled
+                // grain at its codes) is evidence against grain there. Its regions count
+                // as clean, or a low-noise area the model over-predicts would outvote its
+                // own cap and receive the full modelled grain. Same conditions as the cap.
+                bool parentAsksCap = false;
+                if (darkCeiling >= 255 && blockWidth >= 8 && blockHeight >= 8) {
+                    const double parentSigma = metrics[i].sigma / depthScale;
+                    const double parentMean = metrics[i].mean / depthScale;
+                    if (parentSigma <= 0.5 && parentMean > 20.0 && parentMean < 232.0
+                        && metrics[i].maxCode / depthScale > 20.0f && metrics[i].minCode / depthScale < 232.0f) {
+                        const int parentFirst = clamp(static_cast<int>(std::floor(metrics[i].minCode / depthScale)) - 4, 0, 255);
+                        const int parentLast = clamp(static_cast<int>(std::ceil(metrics[i].maxCode / depthScale)) + 4, 0, 255);
+                        const double parentModeled = film_grain_range_peak(predicted[0], values[0], counts[0], parentFirst, parentLast) / depthScale;
+                        parentAsksCap = parentModeled - parentSigma > 0.25;
+                    }
+                }
                 for (int region = 0; region < 4; ++region) {
                     const auto& evidence = metrics[i].sourceRegions[region];
                     const int width = std::min(FGS_QUIET_SIZE, blockWidth - (region % 2) * FGS_QUIET_SIZE);
@@ -2706,7 +2723,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
                     // 0.29, while fine grain of 0.4-0.5 on a smooth wall is real.
                     const double parentLimit = darkCeiling >= 255 ? 0.4 : 0.5;
                     const bool parentClean = blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= parentLimit;
-                    const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3 || parentClean;
+                    const bool clean = evidence.minCode == evidence.maxCode || evidence.sigma / depthScale <= 0.3 || parentClean || parentAsksCap;
                     if (splitCaps) {
                         const bool blendClean = clean || (blockWidth >= 8 && blockHeight >= 8 && metrics[i].sigma / depthScale <= 0.5);
                         auto& blendArea = blendClean ? blendCleanArea : blendGrainyArea;
@@ -2976,7 +2993,7 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             return sts;
         }
     }
-    if (modelValid && params.applyGrain && (splitBlend ? blendCurveLimited : sourceCurveLimited)) {
+    if (modelValid && params.applyGrain && (splitBlend ? (blendCurveLimited || sourceCurveLimited) : sourceCurveLimited)) {
         // Reproduce the same integer scaling on the original curve, then use
         // the actual signalled ratio. Couple it to any earlier scalar source
         // retention/recovery; reducing synthesis alone would blur the picture.
@@ -3007,6 +3024,20 @@ RGY_ERR NVEncFilterFilmGrain::run_filter(const RGYFrameInfo *pInputFrame, RGYFra
             build_strength_lut(sourceParams,bitDepth,sourceLimited,plane,diagnostics.templateGain[plane]);
             for (int x=0;x<FGS_STRENGTH_LUT_SIZE;++x) {
                 if (blendCleanCaps.gain(plane, x) >= 1.0) limited[x] = sourceLimited[x];
+            }
+            if (splitBlend && plane == 0) {
+                // dark-area=2: the blend reads the dark-area=1 caps. Where the signalled
+                // luma curve is capped harder than those (detail that abstains from the
+                // level-2 vote can turn a dark range clean that level 1 votes grainy), the
+                // decoder synthesises less than this blend assumes: return the source for
+                // the signalled strength there, or the range plays bare and denoised.
+                float signalled[FGS_STRENGTH_LUT_SIZE];
+                build_strength_lut(params,bitDepth,signalled,plane,diagnostics.templateGain[plane]);
+                for (int x=0;x<FGS_STRENGTH_LUT_SIZE;++x) {
+                    const double level2=std::min(m_state->sourceCaps.gain(plane, x), m_state->cleanCaps.gain(plane, x));
+                    const double level1=std::min(blendSourceCaps.gain(plane, x), blendCleanCaps.gain(plane, x));
+                    if (level2 < level1) limited[x]=std::min(limited[x], signalled[x]);
+                }
             }
             const double retained=plane==0 ? blendRetained : 0.0;
             const double prior=std::sqrt(std::max(0.0,1.0-recoveryGain*recoveryGain*(1.0-retained*retained)));
