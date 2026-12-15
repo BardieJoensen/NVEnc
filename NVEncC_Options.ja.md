@@ -128,6 +128,7 @@
   - [--atc-sei \<string\> or \<int\> \[HEVCのみ\]](#--atc-sei-string-or-int-hevcのみ)
   - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
   - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+  - [--dhdr10-gen](#--dhdr10-gen)
   - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
   - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
   - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -155,6 +156,7 @@
   - [--video-streamid \<int\>](#--video-streamid-int)
   - [--video-tag \<string\>](#--video-tag-string)
   - [--video-metadata \[\<int\>?\]\<string\> or \[\<int\>?\]\<string\>=\<string\>](#--video-metadata-intstring-or-intstringstring)
+  - [--video-disp-rotation \<auto\|clear\|int\>](#--video-disp-rotation-autoclearint)
   - [--avcodec-prms \<string\>](#--avcodec-prms-string)
   - [--audio-copy \[\<int/string\>\[,\<int/string\>\]...\]](#--audio-copy-intstringintstring)
   - [--audio-codec \[\[\<int/string\>?\]\<string\>\[:\<string\>=\<string\>\[,\<string\>=\<string\>\]...\]...\]](#--audio-codec-intstringstringstringstringstringstring)
@@ -253,6 +255,7 @@
   - [--vpp-chromashift \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-chromashift-param1value1param2value2)
   - [--vpp-deblock \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deblock-param1value1param2value2)
   - [--vpp-deflicker \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-deflicker-param1value1param2value2)
+  - [--vpp-autolevels \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-autolevels-param1value1param2value2)
   - [--vpp-stab \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-stab-param1value1param2value2)
   - [--vpp-colorfix \[\<param1\>=\<value1\>\]\[,\<param2\>=\<value2\>\],...](#--vpp-colorfix-param1value1param2value2)
   - [--vpp-dehalo \[\<param1\>=\<value1\>\[,\<param2\>=\<value2\>\]...\]](#--vpp-dehalo-param1value1param2value2)
@@ -1068,6 +1071,9 @@ HDR10+のメタデータを入力ファイルからそのままコピーしま�
 avhw読み込みでは、フレームの並び替えにタイムスタンプを使用するため、タイムスタンプの取得できないraw ESのような入力ファイルでは使用できません。
 こうした場合には、avsw読み込みを使用してください。 
 
+### --dhdr10-gen
+エンコーダ入力の各フレームを計測して、HDR10+ Profile AのメタデータをHEVCまたはAV1出力へ付与する。PQ・BT.2020非定輝度の10bit P010またはYUV444 CUDA出力が必要。1フレーム分のバッファを使用し、中間ファイルは出力しない。`--dhdr10-info`との併用は不可。
+
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 指定されたdolby visionプロファイルを適用します。[--dolby-vision-rpu](#--dolby-vision-rpu-string)との併用が推奨です。
 
@@ -1309,6 +1315,15 @@ y4m出力の各FRAME行に、ストリーム先頭を0秒とする表示時刻�
   例3: 指定のmetadataを設定する
   --video-metadata 1?title="映像の タイトル" --video-metadata 1?language=jpn
   ```
+
+### --video-disp-rotation &lt;auto|clear|int&gt;
+表示回転行列に対応したコンテナ（MP4/MOVなど）で、出力映像の表示回転を指定する。画素は回転しない。
+
+- `auto`（省略時の既定値）：入力の表示回転行列をそのまま引き継ぐ。
+- `clear`：入力の表示回転行列をコピーしない。
+- 整数：指定した角度の表示回転行列で置き換える。単位は度で、正は反時計回り。
+
+例: `--vpp-rotate 90 --video-disp-rotation clear` で、画素を回転し、入力の表示回転を引き継がない。
 
 ### --avcodec-prms &lt;string&gt;
 avcodec映像エンコーダのパラメータをkey=value形式でカンマ区切りで指定する。
@@ -1963,6 +1978,7 @@ vppフィルタの適用順は固定で、コマンドラインの順序によ�
 - [--vpp-chromashift](#--vpp-chromashift-param1value1param2value2)
 - [--vpp-deblock](#--vpp-deblock-param1value1param2value2)
 - [--vpp-deflicker](#--vpp-deflicker-param1value1param2value2)
+- [--vpp-autolevels](#--vpp-autolevels-param1value1param2value2)
 - [--vpp-stab](#--vpp-stab-param1value1param2value2)
 - [--vpp-colorfix](#--vpp-colorfix-param1value1param2value2)
 - [--vpp-dehalo](#--vpp-dehalo-param1value1param2value2)
@@ -3729,6 +3745,39 @@ H.264の非強フィルタ相当の空間デブロックフィルタ。エンコ
   --vpp-deflicker strength=0.8,damping=0.9,frames=60,predictor=false,chroma=true
   ```
 
+### --vpp-autolevels [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
+同一シーン内の近傍フレームの輝度統計に基づき、YUVのレベルと色差のゲインを補正する。`--vpp-deflicker`の直後に適用される。
+
+| パラメータ | 既定値 | 意味 |
+|:--|:--|:--|
+| autolevel | true | 輝度ヒストグラムから入力レベルを推定する。falseで入力レベルを指定しなければ、画素値の全範囲を使う。 |
+| autogamma | false | 平均輝度からガンマを推定する。 |
+| gamma | 1.0 | autogammaがfalseのときに使う手動ガンマ(0より大きい値)。 |
+| midpoint | 0.5 | 自動ガンマの目標値(0より大きく1未満)。 |
+| gammin, gammax | 1/gammax, 1.5 | 自動ガンマの下限(0.1～1.0)と上限(1.0～10.0)。 |
+| radius | 7 | 統計に使う前後それぞれのフレーム数。0なら当該フレームのみを使う。 |
+| scene_thresh | 20 | シーンチェンジの一次判定のしきい値(0～255)。 |
+| sc2_thresh | 12 | 二次判定で使う画素差のしきい値(0～256)。256で二次判定を無効化する。 |
+| sc2_perc | 33.33 | 二次判定で必要な変化画素の割合(0%以上100%未満)。 |
+| ignore | 1/512 | ヒストグラムの両端から除外する画素の割合(0～0.45)。 |
+| ignore_low, ignore_high | ignore | 暗い側と明るい側の除外割合をそれぞれ上書きする。 |
+| border, border_l, border_r, border_t, border_b | 0 | 統計から除外する縁の幅を画素単位で指定する。各辺には`border`と各辺の指定値の大きい方を使う。 |
+| min_range | 100 | 当該フレームの輝度範囲がこの値より小さいときに補正を弱める。0で無効、64～128で指定する。 |
+| input_low, input_high | 自動 | 入力レベルを0～255で上書きする。両方を指定するときは下限を上限より小さくする。 |
+| output_low, output_high | 自動 | 出力レベルを0～255で上書きする。既定値はリミテッドレンジで16/235、フルレンジで0/255。 |
+
+入力・出力レベルとシーンチェンジのしきい値は8bit基準で指定し、内部で入力ビット深度に合わせて変換する。入力・出力レベルの自動設定は`-1`で明示できる。レンジには入力のVUIを使う。入力のレンジが未指定で、`--colorrange full`または`--colorrange limited`を明示した場合は、その指定を使う。
+
+- 使用例
+
+  ```
+  --vpp-autolevels
+  --vpp-autolevels radius=1,border=8,ignore_high=0.01
+  --vpp-autolevels autolevel=false,autogamma=true,gammax=10
+  ```
+
+Theodor Anschütz、Jim Battle、StainlessSによるAutoLevelsの動作を参考にした。
+
 ### --vpp-stab [&lt;param1&gt;=&lt;value1&gt;[,&lt;param2&gt;=&lt;value2&gt;]...]
 CUDAによる手ぶれ補正フィルタ。輝度成分から位相相関でフレーム間の平行移動を推定し、フレームをワープして補正する。
 
@@ -4610,19 +4659,26 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   | Anime4K Restore | anime4k_restore_cnn_l, anime4k_restore_cnn_soft_l, anime4k_restore_cnn_soft_ul, anime4k_restore_cnn_soft_vl, anime4k_restore_cnn_ul, anime4k_restore_cnn_vl |
   | Anime4K Upscale CNN | anime4k_upscale_cnn_s, anime4k_upscale_cnn_s_dn, anime4k_upscale_cnn_m, anime4k_upscale_cnn_m_dn, anime4k_upscale_cnn_l, anime4k_upscale_cnn_l_dn, anime4k_upscale_cnn_ul, anime4k_upscale_cnn_ul_dn, anime4k_upscale_cnn_vl, anime4k_upscale_cnn_vl_dn |
   | Anime4K GAN | anime4k_gan_s_x2, anime4k_gan_m_x2, anime4k_gan_l_x3, anime4k_gan_vl_x3, anime4k_gan_ul_x4, anime4k_gan_uul_x4 |
-  | HDRTVNet++ | hdrtvnetpp_agcm_dynamic, hdrtvnetpp_ensemble_dynamic |
+  | HDRTVNet++ | hdrtvnetpp_agcm_dynamic, hdrtvnetpp_agcm_stable, hdrtvnetpp_ensemble_dynamic, hdrtvnetpp_ensemble_stable |
+  | HDRTVDM | hdrtvdm, hdrtvdm_3dm, hdrtvdm_davinci |
   | FBCNN | fbcnn_color_blind, fbcnn_gray_blind, fbcnn_color_flex, fbcnn_gray_flex |
   | NAFNet | nafnet_gopro_width32, nafnet_reds_width64, nafnet_sidd_width32, nafnet_sidd_width64 |
-  | super-image | pan_2x/3x/4x, pan_bam_2x/3x/4x, carn_2x/3x/4x, carn_bam_2x/3x/4x, a2n_2x/3x/4x, awsrn_bam_2x/3x/4x, msrn_2x/3x/4x |
+  | İvme | ivme_denoise_v1 |
+  | Restormer | restormer_real_denoising |
+  | super-image | pan_2x/3x/4x, pan_bam_2x/3x/4x, carn_2x/3x/4x, carn_bam_2x/3x/4x, a2n_2x/3x/4x, awsrn_bam_2x/3x/4x, msrn_2x/3x/4x, msrn_bam_2x/3x/4x |
   | WebSR | websr_cnn2x_s_rl, websr_cnn2x_s_an, websr_cnn2x_s_3d, websr_cnn2x_m_rl, websr_cnn2x_m_an, websr_cnn2x_m_3d, websr_cnn2x_l_rl, websr_cnn2x_l_an, websr_cnn2x_l_3d |
   | waifu2x CUNet | waifu2x_cunet_scale2x, waifu2x_cunet_noise0, waifu2x_cunet_noise0_scale2x, waifu2x_cunet_noise1, waifu2x_cunet_noise1_scale2x, waifu2x_cunet_noise2, waifu2x_cunet_noise2_scale2x, waifu2x_cunet_noise3, waifu2x_cunet_noise3_scale2x |
   | waifu2x UpConv7 | waifu2x_upconv7_art_scale2x, waifu2x_upconv7_art_noise0_scale2x, waifu2x_upconv7_art_noise1_scale2x, waifu2x_upconv7_art_noise2_scale2x, waifu2x_upconv7_art_noise3_scale2x, waifu2x_upconv7_photo_scale2x, waifu2x_upconv7_photo_noise0_scale2x, waifu2x_upconv7_photo_noise1_scale2x, waifu2x_upconv7_photo_noise2_scale2x, waifu2x_upconv7_photo_noise3_scale2x |
   | waifu2x VGG7 | waifu2x_vgg7_art_scale2x, waifu2x_vgg7_art_noise0, waifu2x_vgg7_art_noise1, waifu2x_vgg7_art_noise2, waifu2x_vgg7_art_noise3, waifu2x_vgg7_art_y_scale2x, waifu2x_vgg7_art_y_noise1, waifu2x_vgg7_art_y_noise2, waifu2x_vgg7_art_y_noise3, waifu2x_vgg7_photo_scale2x, waifu2x_vgg7_photo_noise0, waifu2x_vgg7_photo_noise1, waifu2x_vgg7_photo_noise2, waifu2x_vgg7_photo_noise3, waifu2x_vgg7_ukbench_scale2x |
   | Real-CUGAN | up2x_latest_no_denoise, up2x_latest_conservative, up2x_latest_denoise1x, up2x_latest_denoise2x, up2x_latest_denoise3x, up3x_latest_no_denoise, up3x_latest_conservative, up3x_latest_denoise3x, up4x_latest_no_denoise, up4x_latest_conservative, up4x_latest_denoise3x, upcunet2x_no_denoise, upcunet2x_no_denoise_int8, upcunet2x_no_denoise_int8_v2 |
   | Real-ESRGAN | realesr_animevideov3, realesr_general_x4v3, realesr_general_wdn_x4v3, realesrgan_anime_6b, realesrgan_anime_6b_int8, realesrgan_anime_6b_int8_v3, realesrgan_x2plus, realesrgan_x4plus, realesrgan_x4plus_anime_6b, realesrnet_x4plus |
+  | PULSE | 2x_pulse_fast |
+  | LiveActionV1 | 2xliveactionv1_span_490000 |
+  | VHS2HD | 2xvhs2hd-realplksr |
   | BSRGAN | bsrgan, bsrganx2, bsrnet |
   | RAVU | ravu_lite_r2, ravu_lite_r3, ravu_lite_r4, ravu_r2, ravu_r3, ravu_r4, ravu_3x_r2, ravu_3x_r3, ravu_3x_r4, ravu_zoom_2x_r2, ravu_zoom_2x_r2_ar, ravu_zoom_3x_r2, ravu_zoom_3x_r2_ar, ravu_zoom_4x_r2, ravu_zoom_4x_r2_ar, ravu_zoom_2x_r3, ravu_zoom_2x_r3_ar, ravu_zoom_3x_r3, ravu_zoom_3x_r3_ar, ravu_zoom_4x_r3, ravu_zoom_4x_r3_ar |
   | EDSR | edsr_baseline_x2, edsr_baseline_x3, edsr_baseline_x4 |
+  | EDVR | edvrm_x4_128x128_frames5, edvrm_x4_160x88_frames5 |
   | ESRGAN/FSSR/RealSR | esrgan, fssr_dped, fssr_jpeg, realsr_dped, realsr_jpeg |
   | NNEDI3 | nnedi3_nns16_win8x4, nnedi3_nns16_win8x6, nnedi3_nns32_win8x4, nnedi3_nns32_win8x6, nnedi3_nns64_win8x4, nnedi3_nns64_win8x6, nnedi3_nns128_win8x4, nnedi3_nns128_win8x6, nnedi3_nns256_win8x4, nnedi3_nns256_win8x6 |
   | KAIR Denoise | dncnn3, dncnn_15, dncnn_25, dncnn_50, dncnn_color_blind, dncnn_gray_blind, drunet_color, drunet_color_int8, drunet_gray, drunet_deblocking_color, drunet_deblocking_grayscale, fdncnn_color, fdncnn_color_clip, fdncnn_gray, fdncnn_gray_clip, ffdnet_color, ffdnet_color_clip, ffdnet_gray, ffdnet_gray_clip |
@@ -4634,6 +4690,10 @@ sudo apt-get install libnvinfer10 libnvonnxparsers10
   --vpp-onnx model=acnet/acnet_s.onnx,provider=cuda,out_res=1920x1080,resize=lanczos4
   --vpp-onnx model=anime4k_restore_cnn_l,out_res=-2x1080
   --vpp-onnx model=hdrtvnetpp_agcm_dynamic,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
+  --vpp-onnx model=hdrtvdm,colormatrix=bt709 --output-depth 10 --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084
+  --vpp-onnx model=ivme_denoise_v1,noise=15
+  --vpp-onnx model=restormer_real_denoising
+  --vpp-onnx model=2x_pulse_fast
   ```
 
 ### --vpp-onnx-deint [&lt;param1&gt;=&lt;value1&gt;][,&lt;param2&gt;=&lt;value2&gt;],...

@@ -60,6 +60,7 @@
 #include "rgy_input_sm.h"
 #include "rgy_input_avcodec.h"
 #include "rgy_output.h"
+#include "rgy_hdr10plus_gen.h"
 #include "rgy_output_avcodec.h"
 #include "rgy_chapter.h"
 #include "rgy_timecode.h"
@@ -112,6 +113,8 @@
 #include "NVEncFilterChromaShift.h"
 #include "NVEncFilterDeblock.h"
 #include "NVEncFilterDeflicker.h"
+#include "NVEncFilterAutoLevels.h"
+#include "NVEncFilterHdr10plusGen.h"
 #include "NVEncFilterStab.h"
 #include "NVEncFilterColorFix.h"
 #include "NVEncFilterGuidedFilter.h"
@@ -955,8 +958,12 @@ RGY_ERR NVEncCore::InitOutput(InEncodeVideoParam *inputParams, NV_ENC_BUFFER_FOR
         muxerCmdline = trim(gen_cmd(inputParams, false, RGYDisableGenCmdFlags::FilePath | RGYDisableGenCmdFlags::CtrlPrms | RGYDisableGenCmdFlags::InputPrms));
     }
 
+    // RGYOutputEncoderPrm はエンコーダの癖に由来する補正(VA-API の HEVC conformance
+    // window、H.264 SPS の色記述・SAR の BSF 後付け)を伝えるもの。NVEnc には該当する
+    // backend が無いので既定値のまま。
     if (auto sts = initWriters(m_pFileWriter, m_pFileWriterListAudio, m_pFileReader, m_AudioReaders,
         &inputParams->common, &inputParams->input, &inputParams->ctrl, outputVideoInfo,
+        RGYOutputEncoderPrm(),
         m_trimParam, m_outputTimebase, m_Chapters, m_hdrseiOut.get(), m_hdr10plus.get(), m_dovirpu.get(), m_encTimestamp.get(),
         false, false, false, rgy_csp_has_alpha(inputParams->outputCsp), inputParams->alphaChannelMode,
         muxerCmdline, m_poolPkt.get(), m_poolFrame.get(), m_pStatus, m_pPerfMonitor, m_pLog); sts != RGY_ERR_NONE) {
@@ -2827,7 +2834,7 @@ RGY_ERR NVEncCore::SetInputParam(InEncodeVideoParam *inputParam) {
     }
 
     auto require_repeat_headers = [this, inputParam]() {
-        return m_hdr10plus || m_hdr10plusMetadataCopy || m_dovirpuMetadataCopy || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0) || inputParam->ctrl.parallelEnc.isEnabled();
+        return m_hdr10plus || m_hdr10plusMetadataCopy || inputParam->common.hdr10plusGen || m_dovirpuMetadataCopy || (m_hdrseiOut && m_hdrseiOut->gen_nal().size() > 0) || inputParam->ctrl.parallelEnc.isEnabled();
     };
 
     if (inputParam->codec_rgy == RGY_CODEC_AV1) {
@@ -3175,6 +3182,7 @@ std::vector<VppType> NVEncCore::CreateVppFilterOrder(const InEncodeVideoParam *i
     if (inputParam->vpp.chromashift.enable) filterPipeline.push_back(VppType::CL_CHROMASHIFT);
     if (inputParam->vpp.deblock.enable)    filterPipeline.push_back(VppType::CL_DEBLOCK);
     if (inputParam->vpp.deflicker.enable)  filterPipeline.push_back(VppType::CL_DEFLICKER);
+    if (inputParam->vpp.autolevels.enable) filterPipeline.push_back(VppType::CL_AUTOLEVELS);
     if (inputParam->vpp.stab.enable)       filterPipeline.push_back(VppType::CL_STAB);
     if (inputParam->vpp.colorfix.enable)   filterPipeline.push_back(VppType::CL_COLORFIX);
     if (inputParam->vpp.dehaze.enable)     filterPipeline.push_back(VppType::CL_DEHAZE);
@@ -3202,6 +3210,8 @@ std::vector<VppType> NVEncCore::CreateVppFilterOrder(const InEncodeVideoParam *i
     if (inputParam->vpp.anime4k.enable)     filterPipeline.push_back(VppType::CL_ANIME4K);
     if (inputParam->vpp.fruc.enable)     filterPipeline.push_back(VppType::CL_FRUC);
     if (inputParam->vppnv.nvvfxFrameGen.enable) filterPipeline.push_back(VppType::NVVFX_FRAME_GENERATION);
+    // エンコーダへ渡す画素を測るため、すべてのフィルタの後に置く。
+    if (inputParam->common.hdr10plusGen)  filterPipeline.push_back(VppType::CL_HDR10PLUS_GEN);
 
     return filterPipeline;
 }
@@ -3447,7 +3457,10 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     };
 
     size_t ifilter = 0;
-    if (filterPipeline.size() > 0 && (inputFrame.csp != firstFilterCsp || filterPipeline.front() == VppType::CL_CROP)) {
+    // AutoLevelsが最初に来る場合も、出力が遅延する前に入力面の解放をキューで管理できるようにする。
+    if (!filterPipeline.empty() && (inputFrame.csp != firstFilterCsp
+        || filterPipeline.front() == VppType::CL_CROP
+        || filterPipeline.front() == VppType::CL_AUTOLEVELS)) {
         if (filterPipeline.front() == VppType::CL_CROP) {
             ifilter++;
         }
@@ -5066,6 +5079,55 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         m_encFps = param->baseFps;
         return RGY_ERR_NONE;
     }
+    if (vppType == VppType::CL_HDR10PLUS_GEN) {
+        auto filter = std::make_unique<NVEncFilterHdr10plusGen>();
+        auto param = std::make_shared<NVEncFilterParamHdr10plusGen>();
+        // エンコーダが出力するVUIで判定・換算する。InitFilters()の最後でm_encVUIを決めるのと同じ手順。
+        param->vui = inputParam->common.out_vui;
+        param->vui.apply_auto(vuiInfo, inputFrame.height);
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], GetEncoderBitDepth(inputParam));
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        const auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = param;
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_AUTOLEVELS) {
+        auto filter = std::make_unique<NVEncFilterAutoLevels>();
+        auto param = std::make_shared<NVEncFilterParamAutoLevels>();
+        param->autolevels = inputParam->vpp.autolevels;
+        param->sampleBitDepth = std::min<int>(RGY_CSP_BIT_DEPTH[inputFrame.csp], GetEncoderBitDepth(inputParam));
+        param->vui = vuiInfo;
+        const auto inputRange = param->vui.colorrange;
+        const auto requestedRange = inputParam->common.out_vui.colorrange;
+        if ((inputRange == RGY_COLORRANGE_UNSPECIFIED || inputRange == RGY_COLORRANGE_AUTO)
+            && (requestedRange == RGY_COLORRANGE_FULL || requestedRange == RGY_COLORRANGE_LIMITED)) {
+            param->vui.colorrange = requestedRange;
+        }
+        param->frameIn = inputFrame;
+        param->frameOut = inputFrame;
+        param->baseFps = m_encFps;
+        param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        const auto sts = filter->init(param, m_pLog);
+        if (sts != RGY_ERR_NONE) {
+            return sts;
+        }
+        cufilters.push_back(std::move(filter));
+        m_pLastFilterParam = param;
+        inputFrame = param->frameOut;
+        m_encFps = param->baseFps;
+        return RGY_ERR_NONE;
+    }
     //stab
     if (vppType == VppType::CL_STAB) {
         unique_ptr<NVEncFilter> filterStab(new NVEncFilterStab());
@@ -5861,6 +5923,15 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
         return sts;
     }
 
+    if ((sts = rgy_hdr10plus_gen_check(inputParam->common, inputParam->codec_rgy, *m_pLog)) != RGY_ERR_NONE) {
+        return sts;
+    }
+#if ENABLE_PROBE_BUILD
+    if (inputParam->common.hdr10plusGen) {
+        PrintMes(RGY_LOG_ERROR, _T("--dhdr10-gen is not supported by the diagnostic build.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+#endif
     if (hdr2sdr_is_bt2446a(inputParam->vpp.colorspace.hdr2sdr.tonemap)) {
         if (inputParam->vpp.libplacebo_tonemapping.enable) {
             PrintMes(RGY_LOG_ERROR, _T("hdr2sdr=bt2446a and --vpp-libplacebo-tonemapping both tone-map the same frames.\n"));
